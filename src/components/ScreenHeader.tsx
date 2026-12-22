@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
+import type { Href } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { BurgerMenu } from './BurgerMenu';
@@ -9,6 +10,7 @@ import { colors } from '../constants/colors';
 import { radius, spacing, MIN_TOUCH } from '../constants/spacing';
 import { typography } from '../constants/typography';
 import { useAuth } from '../hooks/useAuth';
+import { goBack } from '../utils/navigation';
 
 export interface HeaderAction {
   icon: string;
@@ -22,6 +24,11 @@ interface Props {
   subtitle?: string;
   /** Back arrow beside the burger. Off for screens with nothing beneath them. */
   showBack?: boolean;
+  /**
+   * Where back goes when there is no history to pop - after a replace, or on a
+   * deep link straight into this screen. Defaults to Home.
+   */
+  backTo?: Href;
   /** Optional icon button on the right of the bar. */
   action?: HeaderAction;
 }
@@ -35,7 +42,7 @@ interface Props {
  * whole navigation menu - Home does the same job through HeroHeader, which
  * carries the greeting and stats as well.
  */
-export function ScreenHeader({ title, subtitle, showBack = true, action }: Props) {
+export function ScreenHeader({ title, subtitle, showBack = true, backTo, action }: Props) {
   const insets = useSafeAreaInsets();
   const { user, signOut } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -54,7 +61,7 @@ export function ScreenHeader({ title, subtitle, showBack = true, action }: Props
             <IconButton
               icon="arrow-left"
               label="Go back"
-              onPress={() => router.back()}
+              onPress={() => goBack(backTo)}
               testID="header-back"
             />
           ) : null}

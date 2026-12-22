@@ -22,7 +22,7 @@ import type { User } from '../src/types/user';
 import { initials, phoneUi } from '../src/utils/formatters';
 import {
   profileSchema,
-  sanitizeEmail,
+  sanitizePhone,
   sanitizeName,
   type ProfileForm,
 } from '../src/utils/validators';
@@ -30,7 +30,7 @@ import {
 /** The stored account row, in the shape the form works in. */
 const toForm = (u: User): ProfileForm => ({
   name: u.name,
-  phone: u.phone,
+  phone: u.phone ?? '',
   email: u.email_id ?? '',
   address: u.resi_address ?? '',
 });
@@ -46,13 +46,17 @@ const EMPTY_FORM: ProfileForm = { name: '', phone: '', email: '', address: '' };
  *
  * Two fields are deliberately not editable:
  *
- * - **Mobile number.** It is the sign-in credential and Supabase auth owns it,
- *   so changing it here would leave the user signing in with a number their
- *   profile no longer shows. Changing it for real needs an SMS confirmation.
+ * - **Email address.** It is the sign-in credential and Supabase auth owns it,
+ *   so changing it here would leave the user signing in with an address their
+ *   profile no longer shows. Moving an account to a new address needs a
+ *   confirmation mail to that address, which is a flow of its own.
  * - **Join date.** Stored (users.join_date) but never rendered, by request.
  *
+ * The mobile number *is* editable now - it was read-only precisely because it
+ * used to be the credential, and Phase 7 ended that. See version_nov26.md.
+ *
  * Saving writes to local SQLite and queues the row; the sync engine pushes the
- * name, email and address up to `profiles` on its next cycle.
+ * name, phone and address up to `profiles` on its next cycle.
  */
 export default function ProfileScreen() {
   const { status: authStatus, user, updateProfile } = useAuth();
@@ -99,7 +103,10 @@ export default function ProfileScreen() {
     try {
       await updateProfile({
         name: values.name.trim(),
-        email_id: values.email?.trim() || null,
+        // Phone is editable since Phase 7; email is the credential and is not.
+        // Empty stays NULL rather than '' - v5 and 0003 both normalise to one
+        // representation of "no number given".
+        phone: values.phone?.trim() || null,
         resi_address: values.address?.trim() || null,
       });
       setEditing(false);
@@ -188,18 +195,52 @@ export default function ProfileScreen() {
                   )}
                 </Field>
 
-                {/* Never editable - see the note on this component. */}
+                {/* Editable since Phase 7 - it is no longer the credential. */}
                 <Field
                   label="Mobile number"
-                  hint="You sign in with this number, so it cannot be changed here"
+                  hint={editing ? 'Optional - saved for your records only' : undefined}
                   error={errors.phone?.message}
                 >
+                  {editing ? (
+                    <Controller
+                      control={control}
+                      name="phone"
+                      render={({ field: { value, onChange, onBlur } }) => (
+                        <View style={styles.phoneRow}>
+                          <View style={styles.prefix}>
+                            <IndiaFlag width={22} />
+                            <Text style={styles.prefixText}>+91</Text>
+                          </View>
+                          <TextInput
+                            value={value ?? ''}
+                            onChangeText={(t) => onChange(sanitizePhone(t))}
+                            onBlur={onBlur}
+                            placeholder="10 digit number"
+                            placeholderTextColor={colors.textDisabled}
+                            keyboardType="number-pad"
+                            maxLength={10}
+                            style={[styles.phoneInput, errors.phone && styles.inputError]}
+                            accessibilityLabel="Mobile number"
+                          />
+                        </View>
+                      )}
+                    />
+                  ) : (
+                    <ReadOnly
+                      value={user.phone ? phoneUi(user.phone) : 'Not added'}
+                      icon="phone-outline"
+                    />
+                  )}
+                </Field>
+
+                {/* Never editable - it is the sign-in credential now. */}
+                <Field
+                  label="Email"
+                  hint="You sign in with this address, so it cannot be changed here"
+                  error={errors.email?.message}
+                >
                   <View style={styles.phoneRow}>
-                    <View style={styles.prefix}>
-                      <IndiaFlag width={22} />
-                      <Text style={styles.prefixText}>+91</Text>
-                    </View>
-                    <Text style={styles.phoneLocked}>{user.phone}</Text>
+                    <Text style={styles.phoneLocked}>{user.email_id || 'Not added'}</Text>
                     <MaterialCommunityIcons
                       name="lock-outline"
                       size={18}
@@ -207,35 +248,6 @@ export default function ProfileScreen() {
                       style={styles.lockIcon}
                     />
                   </View>
-                </Field>
-
-                <Field
-                  label="Email"
-                  hint={editing ? 'Optional' : undefined}
-                  error={errors.email?.message}
-                >
-                  {editing ? (
-                    <Controller
-                      control={control}
-                      name="email"
-                      render={({ field: { value, onChange, onBlur } }) => (
-                        <TextInput
-                          value={value ?? ''}
-                          onChangeText={(t) => onChange(sanitizeEmail(t))}
-                          onBlur={onBlur}
-                          placeholder="e.g. name@example.com"
-                          placeholderTextColor={colors.textDisabled}
-                          autoCapitalize="none"
-                          keyboardType="email-address"
-                          maxLength={120}
-                          style={[styles.input, errors.email && styles.inputError]}
-                          accessibilityLabel="Email"
-                        />
-                      )}
-                    />
-                  ) : (
-                    <ReadOnly value={user.email_id || 'Not added'} icon="email-outline" />
-                  )}
                 </Field>
 
                 <Field
@@ -316,6 +328,19 @@ export default function ProfileScreen() {
                 ) : null}
               </Card>
 
+              {/*
+                The PIN is not one of the fields above, and deliberately is not
+                stored on the profile row either - locally or in `profiles`. It
+                is the Supabase account password, held as a bcrypt hash in
+                `auth.users.encrypted_password`, which is the only place that
+                can verify a sign-in. A copy on `profiles` would be a readable
+                credential: every row there is selectable by its owner, so the
+                PIN would travel down to any device holding the session, and a
+                second copy could drift out of step with the one that actually
+                authenticates. Changing it therefore goes through Supabase auth
+                (`updatePin` -> `auth.updateUser({ password })`), not through a
+                profile save.
+              */}
               <Pressable
                 onPress={() => router.push('/(auth)/forgot-pin')}
                 style={({ pressed }) => [styles.pinRow, pressed && styles.pinRowPressed]}
@@ -326,7 +351,7 @@ export default function ProfileScreen() {
                 <View style={styles.pinText}>
                   <Text style={styles.pinTitle}>Change PIN</Text>
                   <Text style={styles.pinSubtitle}>
-                    We text a code to your number, then you set a new PIN
+                    We email a code to your address, then you set a new PIN
                   </Text>
                 </View>
                 <MaterialCommunityIcons
@@ -433,6 +458,19 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingHorizontal: spacing.md,
     letterSpacing: 1,
+  },
+  /**
+   * The editable twin of phoneLocked. It sits inside phoneRow, which already
+   * draws the border and the +91 prefix, so this must not draw its own - hence
+   * no borderWidth, unlike `input` above.
+   */
+  phoneInput: {
+    ...typography.body,
+    flex: 1,
+    minHeight: MIN_TOUCH,
+    paddingHorizontal: spacing.md,
+    letterSpacing: 1,
+    color: colors.textPrimary,
   },
   lockIcon: { marginRight: spacing.md },
 

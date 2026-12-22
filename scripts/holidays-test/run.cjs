@@ -36,6 +36,7 @@ const resolveFilename = Module._resolveFilename;
 Module._resolveFilename = function (request, ...rest) {
   if (request === 'expo-crypto') return require.resolve('../migration-test/stub-expo-crypto.cjs');
   if (request === 'expo-sqlite') return require.resolve('../sync-test/stub-expo-sqlite.cjs');
+  if (request === 'react-native') return require.resolve('../stub-react-native.cjs');
   return resolveFilename.call(this, request, ...rest);
 };
 

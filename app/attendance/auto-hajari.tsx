@@ -1,201 +1,98 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Keyboard,
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Redirect, router, useFocusEffect } from 'expo-router';
-import { Controller, useForm } from 'react-hook-form';
-import { zodResolver } from '@hookform/resolvers/zod';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import {
   Card,
-  DateField,
   Dropdown,
   Field,
   FieldError,
   Loader,
+  MonthYearPicker,
   ScreenHeader,
   type DropdownOption,
 } from '../../src/components';
 import { colors, tints } from '../../src/constants/colors';
 import { radius, shadow, spacing, MIN_TOUCH } from '../../src/constants/spacing';
 import { typography } from '../../src/constants/typography';
-import { autoMarkRange } from '../../src/db/queries/attendance';
+import { autoMarkMonthPresent, planAutoMonth } from '../../src/db/queries/attendance';
+import type { AutoMonthPlan, AutoMonthResult } from '../../src/db/queries/attendance';
 import { scheduleSync } from '../../src/services/sync';
 import { useAuth } from '../../src/hooks/useAuth';
 import { useEmployees } from '../../src/hooks/useEmployees';
-import type { Employee } from '../../src/types/attendance';
-import {
-  currentMonth,
-  daysBetween,
-  fromUi,
-  lastNDays,
-  monthEnd,
-  monthStart,
-  prettyDate,
-  previousMonth,
-  today,
-  toUi,
-} from '../../src/utils/date';
-import { initials, statusMeta, wageLabel } from '../../src/utils/formatters';
-import {
-  autoHajariSchema,
-  HAJARI_STATUSES,
-  sanitizeName,
-  type AutoHajariForm,
-  type AutoPeriod,
-  type HajariStatus,
-} from '../../src/utils/validators';
-
-/** The "For period" combo, in the order the spec lists it. */
-const PERIOD_OPTIONS: ReadonlyArray<DropdownOption<AutoPeriod>> = [
-  {
-    value: 'current_month',
-    label: 'Current Month',
-    hint: 'From the 1st of this month up to today',
-    icon: 'calendar-month',
-  },
-  {
-    value: 'last_month',
-    label: 'Last Month',
-    hint: 'The whole of the month before this one',
-    icon: 'calendar-arrow-left',
-  },
-  {
-    value: 'last_15',
-    label: 'Last 15 Days',
-    hint: 'Today and the fourteen days before it',
-    icon: 'calendar-range',
-  },
-  {
-    value: 'last_7',
-    label: 'Last 7 Days',
-    hint: 'Today and the six days before it',
-    icon: 'calendar-week',
-  },
-  {
-    value: 'custom',
-    label: 'Custom Date',
-    hint: 'Pick your own From and To dates',
-    icon: 'calendar-edit',
-  },
-];
-
-/** Present / Absent only - the same everyday choice as the Hajari form. */
-const STATUS_OPTIONS: ReadonlyArray<DropdownOption<HajariStatus>> = HAJARI_STATUSES.map((s) => ({
-  value: s,
-  label: statusMeta[s].label,
-  hint: statusMeta[s].hint,
-  icon: statusMeta[s].icon,
-}));
-
-const MAX_SUGGESTIONS = 6;
-const DEFAULT_PERIOD: AutoPeriod = 'current_month';
-
-interface Span {
-  from: string;
-  to: string;
-}
+import { useAttendanceYears } from '../../src/hooks/useReports';
+import { hasRokadiService, MAX_BIWEEKLY_PRESENT_DAYS } from '../../src/types/attendance';
+import { currentMonth, prettyMonth, toUi } from '../../src/utils/date';
+import { wageTotalLabel } from '../../src/utils/formatters';
 
 /**
- * The window each fixed period stands for, in YYYY-MM-DD. Custom Date has no
- * window of its own - the user's own From/To are used as typed.
+ * Who Auto Hajari will generate for, and why.
  *
- * Current Month stops at today rather than at the end of the month, because
- * attendance cannot be marked for a future date.
+ * It assumes days nobody observed, which is defensible only when the wage does
+ * not depend on the count. A Monthly wage does not. **Rokadi does** - an
+ * assumed day there is money - so one Rokadi service among several is enough
+ * to refuse the whole month.
+ *
+ * **Bi-weekly is accepted**, capped at 15 present days for the month - the same
+ * flat fortnight the payout prices against. No dates are asked for: the first
+ * 15 eligible days are marked and the rest left to the Hajari form, so the
+ * screen stays one Saathi, one month, one tap.
+ *
+ * **Since v11 a day is marked per job**, so this screen is a checkbox list: one
+ * row per service, all ticked by default, and the run writes a month of days
+ * for each ticked job. That is what makes the Rokadi rule a line rather than a
+ * refusal - the cooking can be generated while the per-day cleaning is left
+ * alone.
+ *
+ * Every one of those rules lives in `planAutoMonth`, which both this screen and
+ * `autoMarkMonthPresent` read - the screen to disable Generate and say why, the
+ * writer to refuse however the call arrives. There is no second copy here to
+ * drift out of step.
  */
-const periodSpan = (period: AutoPeriod): Span | null => {
-  switch (period) {
-    case 'current_month':
-      return { from: monthStart(currentMonth()), to: today() };
-    case 'last_month': {
-      const month = previousMonth();
-      return { from: monthStart(month), to: monthEnd(month) };
-    }
-    case 'last_15':
-      return lastNDays(15);
-    case 'last_7':
-      return lastNDays(7);
-    default:
-      return null;
-  }
-};
 
 /**
- * "Auto Hajari (Attendance)" - stamps one status across a whole period for one
- * Saathi, instead of marking day after day on the Hajari form.
+ * "Auto Hajari (Attendance)" - marks a whole month Present for one Saathi in
+ * one tap, instead of marking day after day on the Hajari form.
  *
- * The Saathi is chosen by typing a name and picking a suggestion, which is what
- * fills emp_id, so the id written to the table is always a real Saathi of this
- * user. "For period" drives the From/To boxes: every value but Custom Date
- * fills them in and locks them. The window is then trimmed to the Saathi's Kaam
- * From / Kaam Till period, so a bulk run cannot mark days they were not
- * working. Saving asks for confirmation first, because one tap can write as
- * many rows as the period is long. Days that already carry an entry are never
- * touched: a bulk run must not quietly replace what was marked by hand.
+ * The Saathi combo lists every Working Saathi, not only the eligible ones: a
+ * Rokadi Saathi silently missing from the list reads as a bug, whereas naming
+ * the rule when they are picked teaches it. Generate Entry is then disabled,
+ * and `autoMarkMonthPresent` refuses the same case server-side, so the rule
+ * holds however the call arrives.
+ *
+ * Nothing already in the register is touched. Days that carry an entry are
+ * left exactly as they are and reported back as skipped, and the (Saathi, date)
+ * uniqueness means a second run over the same month adds nothing.
  */
 export default function AutoHajariScreen() {
   const { status: authStatus, user } = useAuth();
+  const years = useAttendanceYears();
 
-  const defaults = useMemo<AutoHajariForm>(() => {
-    const span = periodSpan(DEFAULT_PERIOD) ?? lastNDays(1);
-    return {
-      name: '',
-      emp_id: '',
-      period: DEFAULT_PERIOD,
-      from: toUi(span.from),
-      to: toUi(span.to),
-      status: 'Present',
-    };
-  }, []);
-
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [saved, setSaved] = useState<string | null>(null);
-  const [showSummary, setShowSummary] = useState(false);
-  const [suggestOpen, setSuggestOpen] = useState(false);
-  /** The values waiting on a yes/no in the confirmation dialog. */
-  const [pending, setPending] = useState<AutoHajariForm | null>(null);
-  const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const {
-    control,
-    handleSubmit,
-    reset,
-    watch,
-    setValue,
-    formState: { errors },
-  } = useForm<AutoHajariForm>({
-    resolver: zodResolver(autoHajariSchema),
-    defaultValues: defaults,
-    mode: 'onTouched',
-  });
-
-  const period = watch('period');
-  const typedName = watch('name');
-  const empIdText = watch('emp_id');
-  const fromText = watch('from');
-  const toText = watch('to');
-  const status = watch('status');
-
-  const custom = period === 'custom';
-  const empId = empIdText || null;
-
-  // Only a Saathi still on the books can be given a period of attendance.
+  // Only a Saathi still on the books can be given a month of attendance.
   const {
     employees,
     loading: listLoading,
     error: listError,
     reload,
   } = useEmployees({ status: 'active' });
+
+  const [empId, setEmpId] = useState('');
+  const [month, setMonth] = useState(currentMonth);
+  /**
+   * Which services to generate for. Null means "not touched yet", which reads
+   * as all of them - the spec's default, and what the boxes show.
+   */
+  const [picked, setPicked] = useState<string[] | null>(null);
+
+  /** What a run would do - the single source of the rules. See planAutoMonth. */
+  const [plan, setPlan] = useState<AutoMonthPlan | null>(null);
+  const [planning, setPlanning] = useState(false);
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useFocusEffect(
     useCallback(() => {
@@ -210,525 +107,317 @@ export default function AutoHajariScreen() {
     [],
   );
 
-  // A fixed period owns its From/To boxes; Custom Date hands them back to the
-  // user, keeping whatever the last period put there as a starting point.
-  useEffect(() => {
-    const span = periodSpan(period);
-    if (!span) return;
-    setValue('from', toUi(span.from), { shouldValidate: false });
-    setValue('to', toUi(span.to), { shouldValidate: false });
-  }, [period, setValue]);
+  const options = useMemo<ReadonlyArray<DropdownOption<string>>>(
+    () =>
+      employees.map((e) => ({
+        value: e.id,
+        label: e.name,
+        hint: wageTotalLabel(e.wage_total, e.wage_types, e.service_count),
+        icon: hasRokadiService(e) ? 'cash-clock' : 'calendar-month',
+      })),
+    [employees],
+  );
 
   const selected = employees.find((e) => e.id === empId) ?? null;
 
-  const suggestions = useMemo(() => {
-    const q = typedName.trim().toLowerCase();
-    const pool = q ? employees.filter((e) => e.name.toLowerCase().includes(q)) : employees;
-    return pool.slice(0, MAX_SUGGESTIONS);
-  }, [employees, typedName]);
+  // A new Saathi or month is a different run, so the ticks go back to the
+  // default. Keeping them would carry one Saathi's choice onto the next.
+  useEffect(() => {
+    setPicked(null);
+  }, [empId, month]);
 
-  const askedFrom = fromUi(fromText);
-  const askedTo = fromUi(toText);
-
-  /**
-   * The days that will actually be written: the asked-for window narrowed to
-   * the chosen Saathi's Kaam period. Null means there is nothing to write -
-   * either the window is not filled in yet, or none of it falls inside their
-   * period.
-   */
-  const effective = useMemo<Span | null>(() => {
-    if (!askedFrom || !askedTo || askedTo < askedFrom) return null;
-    const start = selected?.start_date || null;
-    const end = selected?.end_date || null;
-    const from = start && start > askedFrom ? start : askedFrom;
-    const to = end && end < askedTo ? end : askedTo;
-    return to < from ? null : { from, to };
-  }, [askedFrom, askedTo, selected]);
-
-  const trimmed =
-    !!effective &&
-    !!askedFrom &&
-    !!askedTo &&
-    (effective.from !== askedFrom || effective.to !== askedTo);
-  const dayCount = effective ? daysBetween(effective.from, effective.to) : 0;
-
-  const pickSaathi = (employee: Employee) => {
-    setValue('name', employee.name, { shouldValidate: true });
-    setValue('emp_id', String(employee.id), { shouldValidate: true });
-    setSuggestOpen(false);
-    setSaveError(null);
-    Keyboard.dismiss();
-  };
-
-  const onNameChange = (text: string) => {
-    const clean = sanitizeName(text);
-    setValue('name', clean, { shouldValidate: false });
-    // Typed text only stands for a chosen Saathi when it matches a name exactly.
-    const exact = employees.find((e) => e.name.toLowerCase() === clean.trim().toLowerCase());
-    setValue('emp_id', exact ? String(exact.id) : '', { shouldValidate: false });
-    setSuggestOpen(true);
-  };
-
-  const flashSaved = (message: string) => {
-    setSaved(message);
-    if (bannerTimer.current) clearTimeout(bannerTimer.current);
-    bannerTimer.current = setTimeout(() => setSaved(null), 6000);
-  };
-
-  if (authStatus === 'unauthenticated') return <Redirect href="/(auth)/login" />;
-
-  /** Clear: an empty form back on the default Current Month period. */
-  const clearForm = () => {
-    reset(defaults);
-    setShowSummary(false);
-    setSaveError(null);
-    setSaved(null);
-    setSuggestOpen(false);
-    setPending(null);
-  };
-
-  /** Save asks first - a valid form only opens the confirmation. */
-  const onValid = (values: AutoHajariForm) => {
-    setShowSummary(false);
-    setSaveError(null);
-    if (!effective) {
-      setSaveError(
-        selected
-          ? 'No day of this period falls inside ' + selected.name + "'s Kaam period."
-          : 'That period could not be read. Please pick the From and To dates again.',
-      );
-      return;
+  // The plan is read on every change of the three inputs it depends on, so the
+  // refusal on screen is always the one the writer would throw.
+  useEffect(() => {
+    let live = true;
+    if (!empId) {
+      setPlan(null);
+      return () => {
+        live = false;
+      };
     }
-    Keyboard.dismiss();
-    setSuggestOpen(false);
-    setPending(values);
+    setPlanning(true);
+    void planAutoMonth({
+      emp_id: empId,
+      month,
+      entered_by: null,
+      service_names: picked ?? undefined,
+    })
+      .then((next) => {
+        if (live) setPlan(next);
+      })
+      .catch(() => {
+        if (live) setPlan(null);
+      })
+      .finally(() => {
+        if (live) setPlanning(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [empId, month, picked]);
+
+  /** Every service the plan considered - the rows of the checkbox list. */
+  const rows = plan?.services ?? [];
+  const chosen = picked ?? rows.map((r) => r.service_name);
+  const toggleService = (name: string) => {
+    setError(null);
+    setPicked((prev) => {
+      const base = prev ?? rows.map((r) => r.service_name);
+      return base.includes(name) ? base.filter((n) => n !== name) : [...base, name];
+    });
   };
 
-  const confirmSave = async () => {
-    if (!pending || !effective) return;
-    setSaving(true);
-    setSaveError(null);
+  const eligible = !!plan && plan.blocked === null && plan.would_add > 0;
+  const canGenerate = !!selected && eligible && !busy && !planning;
+
+  const generate = async () => {
+    if (!selected) return;
+    setBusy(true);
+    setError(null);
     try {
-      const result = await autoMarkRange({
-        emp_id: pending.emp_id,
-        from: effective.from,
-        to: effective.to,
-        status: pending.status,
+      const result = await autoMarkMonthPresent({
+        emp_id: selected.id,
+        month,
         entered_by: user?.id ?? null,
+        service_names: picked ?? undefined,
       });
-      // One call can mark a whole month; the debounce folds that into a
+      // One run can write a whole month; the debounce folds that into a
       // single upload.
       scheduleSync();
-      setPending(null);
-      const name = pending.name.trim();
-      const left =
-        result.skipped > 0
-          ? ' ' +
-            result.skipped +
-            (result.skipped === 1 ? ' day was' : ' days were') +
-            ' already marked and left unchanged.'
-          : '';
-      flashSaved(
-        result.added === 0
-          ? 'Every day of this period was already marked for ' + name + '. Nothing changed.'
-          : name +
-              ' marked ' +
-              pending.status +
-              ' on ' +
-              result.added +
-              (result.added === 1 ? ' new day.' : ' new days.') +
-              left,
-      );
-      // The period and status stay put so the next Saathi can be given the same
-      // run; only the name is cleared.
-      setValue('name', '', { shouldValidate: false });
-      setValue('emp_id', '', { shouldValidate: false });
+      setConfirming(false);
+      setDone(describe(month, result));
+      if (bannerTimer.current) clearTimeout(bannerTimer.current);
+      bannerTimer.current = setTimeout(() => setDone(null), 8000);
     } catch (e) {
-      setSaveError(
+      setError(
         e instanceof Error && e.message
-          ? 'Could not save: ' + e.message
-          : 'Could not save this attendance. Please try again.',
+          ? e.message
+          : 'Could not generate these entries. Please try again.',
       );
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   };
 
-  const summary = (
-    [
-      ['name', 'Name', errors.name?.message],
-      ['emp_id', 'Name', errors.emp_id?.message],
-      ['period', 'For period', errors.period?.message],
-      ['from', 'From', errors.from?.message],
-      ['to', 'To', errors.to?.message],
-      ['status', 'Status', errors.status?.message],
-    ] as const
-  )
-    .filter(([, , message]) => !!message)
-    .map(([, label, message]) => label + ': ' + message);
-
-  // A failed load leaves employees empty too, so it must not be reported as
+  // A failed load leaves the list empty too, so it must not be reported as
   // "no Saathi yet" - that sends the user off to add a duplicate.
   const noSaathi = !listLoading && !listError && employees.length === 0;
 
-  const subtitle = effective
-    ? prettyDate(effective.from) + '  to  ' + prettyDate(effective.to)
-    : 'Pick a period';
+  if (authStatus === 'unauthenticated') return <Redirect href="/(auth)/login" />;
 
   return (
     <View style={styles.root}>
-      <ScreenHeader title="Auto Hajari (Attendance)" subtitle={subtitle} />
+      <ScreenHeader
+        title="Auto Hajari (Attendance)"
+        subtitle={selected ? selected.name + '  •  ' + prettyMonth(month) : prettyMonth(month)}
+      />
 
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
-        <ScrollView
-          contentContainerStyle={styles.body}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
-        >
-          {saved ? (
-            <View style={styles.successBanner}>
-              <MaterialCommunityIcons name="check-circle" size={22} color={colors.success} />
-              <Text style={styles.successText}>{saved}</Text>
+      <ScrollView contentContainerStyle={styles.body}>
+        {done ? (
+          <View style={styles.successBanner}>
+            <MaterialCommunityIcons name="check-circle" size={22} color={colors.success} />
+            <Text style={styles.successText}>{done}</Text>
+            <Pressable
+              onPress={() => setDone(null)}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="Hide message"
+            >
+              <MaterialCommunityIcons name="close" size={18} color={colors.textSecondary} />
+            </Pressable>
+          </View>
+        ) : null}
+
+        {listError ? (
+          <View style={styles.listError}>
+            <FieldError message={listError} />
+            <Pressable
+              onPress={() => void reload()}
+              style={({ pressed }) => [styles.link, pressed && styles.linkPressed]}
+              accessibilityRole="button"
+              accessibilityLabel="Try loading the Saathi list again"
+            >
+              <Text style={styles.linkText}>Try again</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {noSaathi ? (
+          <View style={styles.noSaathi}>
+            <MaterialCommunityIcons name="account-alert" size={22} color={colors.warning} />
+            <View style={styles.noSaathiText}>
+              <Text style={styles.noSaathiTitle}>No Working Saathi yet</Text>
+              <Text style={styles.noSaathiBody}>
+                Auto Hajari needs a Working Saathi to mark. Add one first.
+              </Text>
               <Pressable
-                onPress={() => setSaved(null)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Hide message"
-              >
-                <MaterialCommunityIcons name="close" size={18} color={colors.textSecondary} />
-              </Pressable>
-            </View>
-          ) : null}
-
-          {showSummary && summary.length > 0 ? (
-            <View style={styles.errorBanner}>
-              <View style={styles.errorBannerHead}>
-                <MaterialCommunityIcons name="alert-circle" size={22} color={colors.error} />
-                <Text style={styles.errorBannerTitle}>
-                  {summary.length === 1
-                    ? 'Please correct 1 field'
-                    : 'Please correct ' + summary.length + ' fields'}
-                </Text>
-              </View>
-              {summary.map((line) => (
-                <Text key={line} style={styles.errorBannerLine}>
-                  {'•  ' + line}
-                </Text>
-              ))}
-            </View>
-          ) : null}
-
-          {listError ? (
-            <View style={styles.listError}>
-              <FieldError message={listError} />
-              <Pressable
-                onPress={() => void reload()}
+                onPress={() => router.push('/admin/new-saathi')}
                 style={({ pressed }) => [styles.link, pressed && styles.linkPressed]}
-                accessibilityRole="button"
-                accessibilityLabel="Try loading the Saathi list again"
+                accessibilityRole="link"
+                accessibilityLabel="Go to New Saathi"
               >
-                <Text style={styles.linkText}>Try again</Text>
+                <Text style={styles.linkText}>Add a new Saathi</Text>
               </Pressable>
+            </View>
+          </View>
+        ) : null}
+
+        <Card title="Auto Hajari details" subtitle="Fields marked * are must">
+          <Field
+            label="Saathi name"
+            required
+            hint={selected ? undefined : 'Whose month to generate'}
+          >
+            <Dropdown
+              title="Saathi name"
+              value={empId}
+              options={options}
+              onChange={(next) => {
+                setEmpId(next);
+                setError(null);
+              }}
+              placeholder={listLoading ? 'Loading...' : 'Select a Saathi'}
+              disabled={options.length === 0 || busy}
+            />
+          </Field>
+
+          <Field label="Month & Year" required>
+            <MonthYearPicker
+              value={month}
+              onChange={(next) => {
+                setMonth(next);
+                setError(null);
+              }}
+              years={years}
+              disabled={busy}
+            />
+          </Field>
+
+          {listLoading && employees.length === 0 ? <Loader label="Loading Saathi..." /> : null}
+
+          {/* One row per service (v11), all ticked by default. The row is also
+              where a service's own story is told - "paid Rokadi", "already at
+              the 15-day ceiling", "15 of 31 days" - because that is per job
+              and a single notice box could only say one of them. */}
+          {selected && rows.length > 0 ? (
+            <Field
+              label="Services"
+              required
+              hint={
+                rows.length > 1
+                  ? 'All ticked by default - untick a job to leave it out'
+                  : undefined
+              }
+            >
+              <View style={styles.serviceList}>
+                {rows.map((row) => {
+                  const ticked = chosen.includes(row.service_name);
+                  return (
+                    <Pressable
+                      key={row.service_name}
+                      onPress={() => toggleService(row.service_name)}
+                      disabled={busy}
+                      style={({ pressed }) => [
+                        styles.serviceRow,
+                        pressed && styles.serviceRowPressed,
+                      ]}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: ticked, disabled: busy }}
+                      accessibilityLabel={row.service_name + ', ' + serviceLine(row)}
+                      testID={'service-' + row.service_name}
+                    >
+                      <MaterialCommunityIcons
+                        name={ticked ? 'checkbox-marked' : 'checkbox-blank-outline'}
+                        size={22}
+                        color={ticked ? colors.primary : colors.textDisabled}
+                      />
+                      <View style={styles.serviceText}>
+                        <Text style={styles.serviceName}>{row.service_name}</Text>
+                        <Text
+                          style={[
+                            styles.serviceHint,
+                            row.skipped_reason ? styles.serviceHintWarn : null,
+                          ]}
+                        >
+                          {serviceLine(row)}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </Field>
+          ) : null}
+
+          {selected && plan?.blocked ? (
+            <View style={styles.blockedBox}>
+              <MaterialCommunityIcons name="cash-remove" size={20} color={colors.warning} />
+              <Text style={styles.blockedText}>{plan.blocked}</Text>
             </View>
           ) : null}
 
-          {noSaathi ? (
-            <View style={styles.noSaathi}>
-              <MaterialCommunityIcons name="account-alert" size={22} color={colors.warning} />
-              <View style={styles.noSaathiText}>
-                <Text style={styles.noSaathiTitle}>No Working Saathi yet</Text>
-                <Text style={styles.noSaathiBody}>
-                  Auto Hajari needs a Working Saathi to mark. Add one first.
-                </Text>
-                <Pressable
-                  onPress={() => router.push('/admin/new-saathi')}
-                  style={({ pressed }) => [styles.link, pressed && styles.linkPressed]}
-                  accessibilityRole="link"
-                  accessibilityLabel="Go to New Saathi"
-                >
-                  <Text style={styles.linkText}>Add a new Saathi</Text>
-                </Pressable>
-              </View>
+          {selected && plan && !plan.blocked ? (
+            <View style={styles.noticeBox}>
+              <MaterialCommunityIcons name="calendar-check" size={18} color={colors.primary} />
+              <Text style={styles.noticeText}>{planText(month, plan, chosen)}</Text>
             </View>
           ) : null}
 
-          <Card title="Auto Hajari details" subtitle="Fields marked * are must">
-            <Field
-              label="Name"
-              required
-              error={errors.name?.message ?? errors.emp_id?.message}
-              hint={selected ? undefined : 'Start typing - the list below suggests your Saathi'}
+          {error ? <FieldError message={error} /> : null}
+
+          <View style={styles.actions}>
+            <Pressable
+              onPress={() => {
+                setError(null);
+                setConfirming(true);
+              }}
+              disabled={!canGenerate}
+              style={({ pressed }) => [
+                styles.btn,
+                styles.btnPrimary,
+                pressed && styles.btnPrimaryPressed,
+                !canGenerate && styles.btnDisabled,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Generate entries for this Saathi and month"
+              accessibilityState={{ disabled: !canGenerate }}
+              testID="generate-entry"
             >
-              <Controller
-                control={control}
-                name="name"
-                render={({ field: { value, onBlur } }) => (
-                  <View
-                    style={[styles.nameBox, (errors.name || errors.emp_id) && styles.inputError]}
-                  >
-                    <MaterialCommunityIcons
-                      name="account-search"
-                      size={22}
-                      color={colors.primary}
-                    />
-                    <TextInput
-                      value={value}
-                      onChangeText={onNameChange}
-                      onBlur={onBlur}
-                      onFocus={() => setSuggestOpen(true)}
-                      placeholder="Type the Saathi name"
-                      placeholderTextColor={colors.textDisabled}
-                      autoCapitalize="words"
-                      autoCorrect={false}
-                      maxLength={50}
-                      style={styles.nameInput}
-                      accessibilityLabel="Saathi name"
-                    />
-                    {value ? (
-                      <Pressable
-                        onPress={() => {
-                          setValue('name', '', { shouldValidate: false });
-                          setValue('emp_id', '', { shouldValidate: false });
-                          setSuggestOpen(true);
-                        }}
-                        hitSlop={10}
-                        accessibilityRole="button"
-                        accessibilityLabel="Clear the name"
-                      >
-                        <MaterialCommunityIcons
-                          name="close-circle"
-                          size={20}
-                          color={colors.textDisabled}
-                        />
-                      </Pressable>
-                    ) : null}
-                  </View>
-                )}
+              <MaterialCommunityIcons
+                name="calendar-multiple-check"
+                size={20}
+                color={colors.onColor}
               />
+              <Text style={styles.btnPrimaryText}>
+                {busy ? 'Generating...' : 'Generate Entry'}
+              </Text>
+            </Pressable>
+          </View>
+        </Card>
+      </ScrollView>
 
-              {selected ? (
-                <View style={styles.chosen}>
-                  <MaterialCommunityIcons name="check-circle" size={16} color={colors.success} />
-                  <Text style={styles.chosenText}>
-                    {wageLabel(selected.wage_amt, selected.wage_type)}
-                  </Text>
-                </View>
-              ) : null}
-
-              {suggestOpen && !selected ? (
-                <View style={styles.suggestBox}>
-                  {listLoading ? (
-                    <Loader label="Loading Saathi..." />
-                  ) : suggestions.length === 0 ? (
-                    <Text style={styles.suggestEmpty}>
-                      {listError
-                        ? 'Could not load your Saathi list.'
-                        : employees.length === 0
-                          ? 'No Working Saathi to mark.'
-                          : 'No Saathi name matches that.'}
-                    </Text>
-                  ) : (
-                    suggestions.map((emp, i) => (
-                      <Pressable
-                        key={emp.id}
-                        onPress={() => pickSaathi(emp)}
-                        style={({ pressed }) => [
-                          styles.suggestRow,
-                          i === suggestions.length - 1 && styles.suggestRowLast,
-                          pressed && styles.suggestRowPressed,
-                        ]}
-                        accessibilityRole="button"
-                        accessibilityLabel={'Choose ' + emp.name}
-                      >
-                        <View style={styles.suggestAvatar}>
-                          <Text style={styles.suggestAvatarText}>{initials(emp.name)}</Text>
-                        </View>
-                        <View style={styles.suggestText}>
-                          <Text style={styles.suggestName}>{emp.name}</Text>
-                          <Text style={styles.suggestMeta}>
-                            {wageLabel(emp.wage_amt, emp.wage_type)}
-                          </Text>
-                        </View>
-                        <MaterialCommunityIcons
-                          name="chevron-right"
-                          size={22}
-                          color={colors.textDisabled}
-                        />
-                      </Pressable>
-                    ))
-                  )}
-                </View>
-              ) : null}
-            </Field>
-
-            <Field
-              label="For period"
-              required
-              error={errors.period?.message}
-              hint={custom ? undefined : 'From and To are set by the period you choose'}
-            >
-              <Controller
-                control={control}
-                name="period"
-                render={({ field: { value, onChange } }) => (
-                  <Dropdown
-                    title="For period"
-                    value={value}
-                    options={PERIOD_OPTIONS}
-                    onChange={onChange}
-                    invalid={!!errors.period}
-                  />
-                )}
-              />
-            </Field>
-
-            {/* From and To read as one window, so they sit side by side. */}
-            <View style={styles.dateRow}>
-              <View style={styles.dateCol}>
-                <Field label="From" required error={errors.from?.message}>
-                  <Controller
-                    control={control}
-                    name="from"
-                    render={({ field: { value, onChange } }) => (
-                      <DateField
-                        title="From"
-                        value={value}
-                        onChange={onChange}
-                        disabled={!custom}
-                        maxDate={toUi(today())}
-                        invalid={!!errors.from}
-                      />
-                    )}
-                  />
-                </Field>
-              </View>
-
-              <View style={styles.dateCol}>
-                <Field label="To" required error={errors.to?.message}>
-                  <Controller
-                    control={control}
-                    name="to"
-                    render={({ field: { value, onChange } }) => (
-                      <DateField
-                        title="To"
-                        value={value}
-                        onChange={onChange}
-                        disabled={!custom}
-                        minDate={fromText}
-                        maxDate={toUi(today())}
-                        invalid={!!errors.to}
-                      />
-                    )}
-                  />
-                </Field>
-              </View>
-            </View>
-
-            {trimmed && effective && selected ? (
-              <View style={styles.noticeBox}>
-                <MaterialCommunityIcons name="information" size={18} color={colors.info} />
-                <Text style={styles.noticeText}>
-                  {'Trimmed to ' +
-                    selected.name +
-                    "'s Kaam period: " +
-                    toUi(effective.from) +
-                    ' to ' +
-                    toUi(effective.to) +
-                    '.'}
-                </Text>
-              </View>
-            ) : null}
-
-            <Field label="Status" required error={errors.status?.message}>
-              <Controller
-                control={control}
-                name="status"
-                render={({ field: { value, onChange } }) => (
-                  <Dropdown
-                    title="Status"
-                    value={value}
-                    options={STATUS_OPTIONS}
-                    onChange={onChange}
-                    invalid={!!errors.status}
-                  />
-                )}
-              />
-            </Field>
-
-            {effective ? (
-              <View style={styles.countBox}>
-                <MaterialCommunityIcons name="calendar-check" size={18} color={colors.primary} />
-                <Text style={styles.countText}>
-                  {'Up to ' +
-                    dayCount +
-                    (dayCount === 1 ? ' day' : ' days') +
-                    ' will be marked ' +
-                    status +
-                    ' - days already marked are left as they are'}
-                </Text>
-              </View>
-            ) : null}
-
-            {saveError && !pending ? <FieldError message={saveError} /> : null}
-
-            {/* Save is the default action: filled, raised and listed first. */}
-            <View style={styles.actions}>
-              <Pressable
-                onPress={handleSubmit(onValid, () => setShowSummary(true))}
-                disabled={saving}
-                style={({ pressed }) => [
-                  styles.btn,
-                  styles.btnPrimary,
-                  pressed && styles.btnPrimaryPressed,
-                  saving && styles.btnDisabled,
-                ]}
-                accessibilityRole="button"
-                accessibilityLabel="Save this auto attendance"
-                accessibilityState={{ disabled: saving }}
-              >
-                <MaterialCommunityIcons name="content-save" size={20} color={colors.onColor} />
-                <Text style={styles.btnPrimaryText}>{saving ? 'Saving...' : 'Save'}</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={clearForm}
-                disabled={saving}
-                style={({ pressed }) => [
-                  styles.btn,
-                  styles.btnGhost,
-                  pressed && styles.btnGhostPressed,
-                  saving && styles.btnDisabled,
-                ]}
-                accessibilityRole="button"
-                accessibilityLabel="Clear the form"
-              >
-                <Text style={styles.btnGhostText}>Clear</Text>
-              </Pressable>
-            </View>
-          </Card>
-        </ScrollView>
-      </KeyboardAvoidingView>
-
-      <ConfirmSave
-        form={pending}
-        span={effective}
-        days={dayCount}
-        busy={saving}
-        error={saveError}
-        onConfirm={() => void confirmSave()}
-        onCancel={() => setPending(null)}
+      <ConfirmGenerate
+        name={selected?.name ?? ''}
+        month={month}
+        plan={plan}
+        chosen={chosen}
+        visible={confirming}
+        busy={busy}
+        error={error}
+        onConfirm={() => void generate()}
+        onCancel={() => setConfirming(false)}
       />
     </View>
   );
 }
 
 interface ConfirmProps {
-  form: AutoHajariForm | null;
-  span: Span | null;
-  days: number;
+  name: string;
+  month: string;
+  plan: AutoMonthPlan | null;
+  chosen: string[];
+  visible: boolean;
   busy: boolean;
   error: string | null;
   onConfirm: () => void;
@@ -736,41 +425,55 @@ interface ConfirmProps {
 }
 
 /**
- * Save confirmation.
+ * Generate confirmation.
  *
- * It spells out the Saathi, the status, the window and how many days it covers,
- * and says that days already marked are left alone - because one tap here can
- * write as many rows as the period is long.
+ * One tap here writes as many rows as the month is long, so it names the
+ * Saathi and the month and repeats that existing entries survive untouched.
  */
-function ConfirmSave({ form, span, days, busy, error, onConfirm, onCancel }: ConfirmProps) {
+function ConfirmGenerate({
+  name,
+  month,
+  plan,
+  chosen,
+  visible,
+  busy,
+  error,
+  onConfirm,
+  onCancel,
+}: ConfirmProps) {
   return (
     <Modal
       transparent
-      visible={!!form && !!span}
+      visible={visible}
       animationType="fade"
       onRequestClose={busy ? () => {} : onCancel}
     >
       <View style={styles.scrim}>
         <View style={styles.dialog}>
           <View style={styles.dialogIcon}>
-            <MaterialCommunityIcons name="calendar-check" size={28} color={colors.primary} />
+            <MaterialCommunityIcons
+              name="calendar-multiple-check"
+              size={28}
+              color={colors.primary}
+            />
           </View>
 
-          <Text style={styles.dialogTitle}>Save this auto Hajari?</Text>
+          <Text style={styles.dialogTitle}>Generate this month?</Text>
           <Text style={styles.dialogBody}>
-            {form && span
-              ? form.name.trim() +
-                ' will be marked ' +
-                form.status +
-                ' on all ' +
-                days +
-                (days === 1 ? ' day' : ' days') +
-                ' from ' +
-                toUi(span.from) +
-                ' to ' +
-                toUi(span.to) +
-                ' that is not marked yet. Days that already have an entry are left as they are.'
-              : ''}
+            {name +
+              ' will be marked Present on ' +
+              (plan
+                ? plan.would_add === 1
+                  ? '1 day'
+                  : plan.would_add + ' days'
+                : 'every day') +
+              ' of ' +
+              prettyMonth(month) +
+              (plan
+                ? ', across ' +
+                  (chosen.length === 1 ? chosen[0] : chosen.length + ' services')
+                : '') +
+              '. Days that already have an entry are left as they are.'}
           </Text>
 
           {error ? <FieldError message={error} /> : null}
@@ -786,7 +489,7 @@ function ConfirmSave({ form, span, days, busy, error, onConfirm, onCancel }: Con
                 busy && styles.dialogBtnDisabled,
               ]}
               accessibilityRole="button"
-              accessibilityLabel="Do not save yet"
+              accessibilityLabel="Do not generate"
             >
               <Text style={styles.dialogBtnGhostText}>Cancel</Text>
             </Pressable>
@@ -801,10 +504,12 @@ function ConfirmSave({ form, span, days, busy, error, onConfirm, onCancel }: Con
                 busy && styles.dialogBtnDisabled,
               ]}
               accessibilityRole="button"
-              accessibilityLabel="Save this auto attendance"
-              testID="confirm-auto-hajari"
+              accessibilityLabel="Generate the entries"
+              testID="confirm-generate"
             >
-              <Text style={styles.dialogBtnPrimaryText}>{busy ? 'Saving...' : 'Save'}</Text>
+              <Text style={styles.dialogBtnPrimaryText}>
+                {busy ? 'Generating...' : 'Generate'}
+              </Text>
             </Pressable>
           </View>
         </View>
@@ -813,11 +518,139 @@ function ConfirmSave({ form, span, days, busy, error, onConfirm, onCancel }: Con
   );
 }
 
+/**
+ * One service's line under its checkbox.
+ *
+ * It answers the only question a per-service run raises - what will this box
+ * actually do - and it has to carry the reasons too, because they are per job:
+ * one service can be at the Bi-weekly ceiling while another is outside its
+ * Kaam period and a third is simply ready.
+ */
+function serviceLine(row: AutoMonthPlan['services'][number]): string {
+  if (row.skipped_reason) return row.skipped_reason;
+
+  const head =
+    row.would_add === 0
+      ? 'Every eligible day is already marked'
+      : (row.would_add === 1 ? '1 day' : row.would_add + ' days') + ' to mark';
+
+  const window =
+    row.trimmed && row.from
+      ? ' (' + toUi(row.from) + ' to ' + toUi(row.to) + ')'
+      : '';
+
+  const cap =
+    row.capped && row.wage_type === 'Bi-weekly'
+      ? ' - capped at ' + MAX_BIWEEKLY_PRESENT_DAYS + ' days for a Bi-weekly wage'
+      : '';
+
+  return row.wage_type + '  •  ' + head + window + cap;
+}
+
+/**
+ * What the run would do in total, in one sentence - the preview above Generate.
+ *
+ * It leads with the day count rather than the services, because that is the
+ * number a household can check against what they remember. The per-service
+ * detail is already on each row.
+ */
+function planText(month: string, plan: AutoMonthPlan, chosen: string[]): string {
+  const running = plan.services.filter(
+    (sv) => sv.skipped_reason === null && chosen.includes(sv.service_name),
+  );
+
+  if (running.length === 0) {
+    return 'Nothing is ticked that can be generated, so Generate has nothing to write.';
+  }
+  if (plan.would_add === 0) {
+    return (
+      'Every eligible day of ' +
+      prettyMonth(month) +
+      ' is already marked for ' +
+      (running.length === 1 ? running[0].service_name : 'these services') +
+      ', so nothing would change.'
+    );
+  }
+
+  const across =
+    running.length === 1
+      ? ' for ' + running[0].service_name
+      : ' across ' + running.length + ' services';
+
+  return (
+    (plan.would_add === 1 ? '1 day' : plan.would_add + ' days') +
+    ' of ' +
+    prettyMonth(month) +
+    across +
+    ' would be set Present. Days that already have an entry are left exactly as they are.'
+  );
+}
+
+/**
+ * What the run did, in one sentence.
+ *
+ * A per-service run can do three different things at once - write a month for
+ * one job, find another already marked, skip a third as Rokadi - so the
+ * sentence names the services it wrote for and counts the rest rather than
+ * trying to narrate all of them.
+ */
+function describe(month: string, result: AutoMonthResult): string {
+  const wrote = result.services.filter((sv) => sv.added > 0);
+  const period = prettyMonth(month);
+
+  if (wrote.length === 0) {
+    const capped = result.services.some((sv) => sv.capped);
+    return (
+      'Nothing was generated for ' +
+      result.emp_name +
+      ' in ' +
+      period +
+      (capped
+        ? ': the Bi-weekly ceiling of ' +
+          MAX_BIWEEKLY_PRESENT_DAYS +
+          ' present days is already reached.'
+        : result.skipped > 0
+          ? ': every eligible day is already marked.'
+          : '.')
+    );
+  }
+
+  const names = wrote.map((sv) => sv.service_name).join(' and ');
+  const left =
+    result.skipped > 0
+      ? ' ' +
+        result.skipped +
+        (result.skipped === 1 ? ' day was' : ' days were') +
+        ' already marked and left unchanged.'
+      : '';
+  const capped = wrote.filter((sv) => sv.capped);
+  const cap =
+    capped.length > 0
+      ? ' ' +
+        capped.map((sv) => sv.service_name).join(' and ') +
+        ' stopped at the Bi-weekly ' +
+        MAX_BIWEEKLY_PRESENT_DAYS +
+        '-day ceiling.'
+      : '';
+
+  return (
+    result.added +
+    (result.added === 1 ? ' day' : ' days') +
+    ' of ' +
+    period +
+    ' marked Present for ' +
+    result.emp_name +
+    ' (' +
+    names +
+    ').' +
+    left +
+    cap
+  );
+}
+
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.background },
-  flex: { flex: 1 },
-
-  body: { padding: spacing.lg, paddingBottom: spacing.huge, gap: spacing.lg },
+  body: { padding: spacing.lg, paddingBottom: spacing.huge },
 
   successBanner: {
     flexDirection: 'row',
@@ -826,25 +659,11 @@ const styles = StyleSheet.create({
     backgroundColor: tints.success,
     borderRadius: radius.md,
     padding: spacing.md,
+    marginBottom: spacing.lg,
   },
   successText: { ...typography.captionStrong, color: colors.success, flex: 1, fontSize: 14 },
 
-  errorBanner: {
-    backgroundColor: tints.error,
-    borderRadius: radius.md,
-    padding: spacing.md,
-    gap: spacing.xxs,
-  },
-  errorBannerHead: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  errorBannerTitle: { ...typography.bodyStrong, color: colors.error, fontSize: 15, flex: 1 },
-  errorBannerLine: { ...typography.caption, color: colors.error, marginLeft: spacing.xl },
-
-  listError: {
-    backgroundColor: tints.error,
-    borderRadius: radius.md,
-    padding: spacing.md,
-    gap: spacing.xs,
-  },
+  listError: { marginBottom: spacing.lg },
 
   noSaathi: {
     flexDirection: 'row',
@@ -852,100 +671,65 @@ const styles = StyleSheet.create({
     backgroundColor: tints.warning,
     borderRadius: radius.md,
     padding: spacing.md,
+    marginBottom: spacing.lg,
   },
   noSaathiText: { flex: 1 },
-  noSaathiTitle: { ...typography.bodyStrong, fontSize: 15, color: colors.warning },
-  noSaathiBody: { ...typography.caption, marginTop: 2 },
-  link: { marginTop: spacing.sm, alignSelf: 'flex-start' },
-  linkPressed: { opacity: 0.6 },
-  linkText: {
-    ...typography.captionStrong,
-    fontSize: 14,
-    color: colors.primary,
-    textDecorationLine: 'underline',
-  },
+  noSaathiTitle: { ...typography.captionStrong, fontSize: 14, color: colors.warning },
+  noSaathiBody: { ...typography.caption, fontSize: 13, marginTop: 2 },
 
-  inputError: { borderColor: colors.error },
-
-  nameBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    height: MIN_TOUCH,
-    borderWidth: 1.5,
-    borderColor: colors.border,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    backgroundColor: colors.surface,
-  },
-  nameInput: { flex: 1, height: '100%', fontSize: 16, color: colors.textPrimary },
-
-  chosen: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, marginTop: spacing.xs },
-  chosenText: { ...typography.captionStrong, fontSize: 13, color: colors.success },
-
-  suggestBox: {
-    marginTop: spacing.sm,
+  // The service checkbox list. Rows rather than chips: each carries a second
+  // line - what it will do, or why it will not - which a chip cannot.
+  serviceList: {
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: radius.md,
-    backgroundColor: colors.surface,
     overflow: 'hidden',
   },
-  suggestEmpty: { ...typography.caption, padding: spacing.md },
-  suggestRow: {
+  serviceRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
-    paddingHorizontal: spacing.md,
+    minHeight: MIN_TOUCH,
     paddingVertical: spacing.sm,
-    minHeight: 54,
+    paddingHorizontal: spacing.md,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  suggestRowLast: { borderBottomWidth: 0 },
-  suggestRowPressed: { backgroundColor: colors.primaryTint },
-  suggestAvatar: {
-    width: 36,
-    height: 36,
-    borderRadius: radius.pill,
-    backgroundColor: colors.primaryTint,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  suggestAvatarText: { ...typography.captionStrong, color: colors.primary, fontSize: 13 },
-  suggestText: { flex: 1 },
-  suggestName: { ...typography.bodyStrong, fontSize: 15 },
-  suggestMeta: { ...typography.caption, fontSize: 12 },
-
-  dateRow: { flexDirection: 'row', gap: spacing.md },
-  dateCol: { flex: 1 },
+  serviceRowPressed: { backgroundColor: colors.primaryTint },
+  serviceText: { flex: 1 },
+  serviceName: { ...typography.bodyStrong, fontSize: 15 },
+  serviceHint: { ...typography.caption, fontSize: 12, marginTop: 2, lineHeight: 17 },
+  serviceHintWarn: { color: colors.warning },
 
   noticeBox: {
     flexDirection: 'row',
-    alignItems: 'center',
     gap: spacing.sm,
-    marginTop: spacing.lg,
-    padding: spacing.md,
-    borderRadius: radius.md,
-    backgroundColor: tints.info,
-  },
-  noticeText: { ...typography.caption, color: colors.info, flex: 1, fontSize: 13 },
-
-  countBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginTop: spacing.lg,
-    padding: spacing.md,
-    borderRadius: radius.md,
     backgroundColor: colors.primaryTint,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginTop: spacing.lg,
   },
-  countText: { ...typography.captionStrong, color: colors.primary, flex: 1, fontSize: 13 },
+  noticeText: { ...typography.caption, fontSize: 13, flex: 1, lineHeight: 19 },
 
-  actions: { flexDirection: 'row', gap: spacing.md, marginTop: spacing.xl },
-  btn: {
+  blockedBox: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    backgroundColor: tints.warning,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginTop: spacing.lg,
+  },
+  blockedText: {
+    ...typography.caption,
+    fontSize: 13,
     flex: 1,
-    height: 54,
+    lineHeight: 19,
+    color: colors.textPrimary,
+  },
+
+  actions: { marginTop: spacing.xl },
+  btn: {
+    minHeight: MIN_TOUCH,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -953,21 +737,10 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     borderWidth: 1.5,
   },
-  btnPrimary: {
-    backgroundColor: colors.primary,
-    borderColor: colors.primary,
-    shadowColor: colors.primaryDark,
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 3,
-  },
+  btnPrimary: { backgroundColor: colors.primary, borderColor: colors.primary },
   btnPrimaryPressed: { backgroundColor: colors.primaryDark },
   btnPrimaryText: { ...typography.button, color: colors.onColor },
-  btnGhost: { backgroundColor: colors.surface, borderColor: colors.border },
-  btnGhostPressed: { backgroundColor: colors.background },
-  btnGhostText: { ...typography.button, color: colors.textSecondary },
-  btnDisabled: { opacity: 0.6 },
+  btnDisabled: { opacity: 0.5 },
 
   scrim: {
     flex: 1,
@@ -1015,4 +788,13 @@ const styles = StyleSheet.create({
   dialogBtnGhostText: { ...typography.button, fontSize: 15, color: colors.textSecondary },
   dialogBtnPrimary: { backgroundColor: colors.primary, borderColor: colors.primary },
   dialogBtnPrimaryText: { ...typography.button, fontSize: 15, color: colors.onColor },
+
+  link: { marginTop: spacing.sm, alignSelf: 'flex-start' },
+  linkPressed: { opacity: 0.6 },
+  linkText: {
+    ...typography.captionStrong,
+    fontSize: 14,
+    color: colors.primary,
+    textDecorationLine: 'underline',
+  },
 });

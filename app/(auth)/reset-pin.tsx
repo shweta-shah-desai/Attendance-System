@@ -11,7 +11,7 @@ const EMPTY: PinResetForm = { pin: '', confirmPin: '' };
 /**
  * Forgotten PIN, step three: set the new one.
  *
- * Reached only from the verify screen, which means the SMS code has already
+ * Reached only from the verify screen, which means the emailed code has already
  * been confirmed and a session exists - that session is what authorises the
  * password change, so there is no code or old PIN to ask for again. Cancel
  * signs out rather than going back, since a half-finished reset must not

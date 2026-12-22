@@ -10,8 +10,15 @@ import { getDb } from '../client';
  * are called, when to run - is src/services/sync.ts.
  */
 
-/** The three syncable tables. `settings` and `holidays` stay device-local. */
-export const SYNC_TABLES = ['users', 'employees', 'attendance'] as const;
+/** The six syncable tables. `settings` and `holidays` stay device-local. */
+export const SYNC_TABLES = [
+  'users',
+  'employees',
+  'employee_services',
+  'attendance',
+  'attendance_payout',
+  'advance_payment',
+] as const;
 export type SyncTable = (typeof SYNC_TABLES)[number];
 
 export type Row = Record<string, unknown>;
@@ -111,11 +118,18 @@ export async function upsertPulled(
 
   let written = 0;
   for (const row of rows) {
-    // One mark per Saathi per day is a UNIQUE on (emp_id, date), which a row
-    // from another device can collide with under a different uuid. Settle that
+    // One mark per Saathi per day per service is a UNIQUE on
+    // (emp_id, date, service_name) since v11, and one payout line per Saathi
+    // per month per service is a UNIQUE on (emp_id, year, month, service_name)
+    // since v9 - which is also the UNIQUE `advance_payment` carries since v12.
+    // A row from another device can collide with any of them under a
+    // different uuid. Settle that
     // the same last-write-wins way before the insert, or the whole pull fails
     // on a constraint the conflict clause above cannot see.
     if (name === 'attendance' && !(await resolveDateClash(row))) continue;
+    if (name === 'attendance_payout' && !(await resolvePayoutClash(row))) continue;
+    if (name === 'employee_services' && !(await resolveServiceClash(row))) continue;
+    if (name === 'advance_payment' && !(await resolveAdvanceClash(row))) continue;
 
     const res = await db.runAsync(sql, ...columns.map((c) => (row[c] ?? null) as never), 0);
     written += res.changes;
@@ -125,15 +139,21 @@ export async function upsertPulled(
 
 /**
  * Returns false if the incoming attendance row should be dropped because this
- * device holds a newer mark for the same Saathi and date; otherwise clears the
- * losing local row out of the way and returns true.
+ * device holds a newer mark for the same Saathi, date and service; otherwise
+ * clears the losing local row out of the way and returns true.
+ *
+ * The service name is part of the comparison since v11: two devices marking
+ * *different* jobs on the same day are not in conflict at all, and settling
+ * them against each other would throw one of the two marks away.
  */
 async function resolveDateClash(row: Row): Promise<boolean> {
   const db = await getDb();
   const clash = await db.getFirstAsync<{ id: string; updated_at: string }>(
-    'SELECT id, updated_at FROM attendance WHERE emp_id = ? AND date = ? AND id <> ?',
+    `SELECT id, updated_at FROM attendance
+      WHERE emp_id = ? AND date = ? AND service_name = ? AND id <> ?`,
     row.emp_id as string,
     row.date as string,
+    row.service_name as string,
     row.id as string,
   );
   if (!clash) return true;
@@ -143,6 +163,93 @@ async function resolveDateClash(row: Row): Promise<boolean> {
   // it is a duplicate of the incoming one that lost the timestamp comparison.
   // Soft-deleting it would push a tombstone for the day that is still marked.
   await db.runAsync('DELETE FROM attendance WHERE id = ?', clash.id);
+  return true;
+}
+
+/**
+ * The same last-write-wins settlement for `attendance_payout`, whose UNIQUE is
+ * (emp_id, year, month, service_name) since v9 - one line per service, so the
+ * name is part of the slot being contested.
+ *
+ * Two devices that both run Auto Calculation for the same Saathi and month
+ * mint two different uuids for one logical line, so the slot has to be cleared
+ * before the insert can land. The loser is hard-deleted rather than
+ * soft-deleted for the same reason as a clashing mark: it is a duplicate that
+ * lost a timestamp comparison, not a line the household owner chose to remove,
+ * and a tombstone would push a deletion for a month that still has a payout.
+ */
+async function resolvePayoutClash(row: Row): Promise<boolean> {
+  const db = await getDb();
+  const clash = await db.getFirstAsync<{ id: string; updated_at: string }>(
+    `SELECT id, updated_at FROM attendance_payout
+      WHERE emp_id = ? AND year = ? AND month = ? AND service_name = ? AND id <> ?`,
+    row.emp_id as string,
+    row.year as number,
+    row.month as number,
+    row.service_name as string,
+    row.id as string,
+  );
+  if (!clash) return true;
+  if (clash.updated_at >= (row.updated_at as string)) return false;
+
+  await db.runAsync('DELETE FROM attendance_payout WHERE id = ?', clash.id);
+  return true;
+}
+
+/**
+ * The same settlement for `employee_services`, whose UNIQUE is
+ * (emp_id, service_name).
+ *
+ * Two devices that both add "Cooking" to the same Saathi offline mint two
+ * different uuids for one service, and the later pull would fail the
+ * constraint. The name is matched exactly, the way the constraint does, rather
+ * than case-insensitively like the form's own duplicate check: SQLite enforces
+ * this one byte for byte, so "Cooking" and "cooking" really are two rows here
+ * and settling them as a clash would delete a service nobody asked to remove.
+ */
+async function resolveServiceClash(row: Row): Promise<boolean> {
+  const db = await getDb();
+  const clash = await db.getFirstAsync<{ id: string; updated_at: string }>(
+    `SELECT id, updated_at FROM employee_services
+      WHERE emp_id = ? AND service_name = ? AND id <> ?`,
+    row.emp_id as string,
+    row.service_name as string,
+    row.id as string,
+  );
+  if (!clash) return true;
+  if (clash.updated_at >= (row.updated_at as string)) return false;
+
+  await db.runAsync('DELETE FROM employee_services WHERE id = ?', clash.id);
+  return true;
+}
+
+/**
+ * The same settlement for `advance_payment`, whose UNIQUE is
+ * (emp_id, year, month, service_name) since v12 - the same slot shape a payout
+ * line contests, for the same reason: one advance figure per job per month.
+ *
+ * Two devices that both record October's advance for the cooking mint two
+ * uuids for one figure, and keeping both would deduct the advance twice. The
+ * loser is hard-deleted rather than soft-deleted, like every other clash here:
+ * it is a duplicate that lost a timestamp comparison, not an advance the
+ * household owner chose to remove, and a tombstone would push a deletion for
+ * money that is still owed back.
+ */
+async function resolveAdvanceClash(row: Row): Promise<boolean> {
+  const db = await getDb();
+  const clash = await db.getFirstAsync<{ id: string; updated_at: string }>(
+    `SELECT id, updated_at FROM advance_payment
+      WHERE emp_id = ? AND year = ? AND month = ? AND service_name = ? AND id <> ?`,
+    row.emp_id as string,
+    row.year as number,
+    row.month as number,
+    row.service_name as string,
+    row.id as string,
+  );
+  if (!clash) return true;
+  if (clash.updated_at >= (row.updated_at as string)) return false;
+
+  await db.runAsync('DELETE FROM advance_payment WHERE id = ?', clash.id);
   return true;
 }
 
@@ -176,7 +283,13 @@ export async function adoptLocalData(ownerId: string): Promise<number> {
   );
 
   let adopted = 0;
-  for (const name of ['employees', 'attendance'] as const) {
+  for (const name of [
+    'employees',
+    'employee_services',
+    'attendance',
+    'attendance_payout',
+    'advance_payment',
+  ] as const) {
     const res = await db.runAsync(
       `UPDATE ${table(name)} SET owner_id = ?, pending_sync = 1 WHERE owner_id <> ?`,
       ownerId,

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Text, TextInput } from 'react-native';
 import { router } from 'expo-router';
+import { goBack } from '../../src/utils/navigation';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import {
@@ -8,6 +9,7 @@ import {
   AuthLink,
   AuthPopup,
   CodeField,
+  EmailField,
   FieldError,
   PhoneField,
   authStyles,
@@ -16,15 +18,22 @@ import { colors } from '../../src/constants/colors';
 import { useAuth } from '../../src/hooks/useAuth';
 import { sanitizeName, signupSchema, type SignupForm } from '../../src/utils/validators';
 
-const EMPTY: SignupForm = { name: '', phone: '', pin: '', confirmPin: '' };
+const EMPTY: SignupForm = { name: '', email: '', phone: '', pin: '', confirmPin: '' };
 
 /**
- * Creating a register: name, mobile, and a 6-digit PIN typed twice.
+ * Creating a register: name, email, an optional mobile, and a 6-digit PIN
+ * typed twice.
  *
- * The PIN is confirmed because it is the only credential - a mistyped one
- * locks the register until an SMS reset, so catching it here is cheaper than
- * catching it later. The name goes into the signup metadata, where the
- * server-side handle_new_user trigger reads it to build the profile row.
+ * The email is the credential and is confirmed by a 6-digit code Supabase
+ * mails out. The mobile number is kept on the form but is now information
+ * only - it is stored and synced, never verified, and may be left blank.
+ * See version_nov26.md for why it stopped being the credential.
+ *
+ * The PIN is confirmed because it is the only secret - a mistyped one locks
+ * the register until an email reset, so catching it here is cheaper than
+ * catching it later. The name and the number both go into the signup
+ * metadata, where the server-side handle_new_user trigger reads them to build
+ * the profile row.
  */
 export default function SignupScreen() {
   const { signUp } = useAuth();
@@ -45,13 +54,13 @@ export default function SignupScreen() {
     setSubmitting(true);
     setFormError(null);
     try {
-      const { needsOtp } = await signUp(values.name, values.phone, values.pin);
+      const { needsOtp } = await signUp(values.name, values.email, values.phone ?? '', values.pin);
       if (needsOtp) {
-        // The Supabase project confirms phone numbers, so the account exists
-        // but has no session yet - the code screen finishes the job.
+        // The Supabase project confirms email addresses, so the account
+        // exists but has no session yet - the code screen finishes the job.
         router.replace({
           pathname: '/(auth)/verify',
-          params: { phone: values.phone, purpose: 'signup' },
+          params: { email: values.email, purpose: 'signup' },
         });
         return;
       }
@@ -68,9 +77,9 @@ export default function SignupScreen() {
   return (
     <AuthPopup
       open
-      onCancel={() => router.back()}
+      onCancel={() => goBack('/(auth)/login')}
       cancelLabel="Cancel signup"
-      title="Create your register"
+      title="Sign Up"
       subtitle="Your Hajari is saved to the cloud, so it survives a lost phone."
     >
       <Text style={authStyles.label}>Your name</Text>
@@ -96,11 +105,26 @@ export default function SignupScreen() {
 
       <Controller
         control={control}
+        name="email"
+        render={({ field: { value, onChange, onBlur } }) => (
+          <EmailField
+            label="Email address"
+            value={value}
+            onChangeText={onChange}
+            onBlur={onBlur}
+            error={errors.email?.message}
+            returnKeyType="next"
+          />
+        )}
+      />
+
+      <Controller
+        control={control}
         name="phone"
         render={({ field: { value, onChange, onBlur } }) => (
           <PhoneField
-            label="Mobile number"
-            value={value}
+            label="Mobile number (optional)"
+            value={value ?? ''}
             onChangeText={onChange}
             onBlur={onBlur}
             error={errors.phone?.message}
@@ -145,15 +169,16 @@ export default function SignupScreen() {
       <FieldError message={formError ?? undefined} />
 
       <Text style={authStyles.note}>
-        We will text a 6-digit code to this number to confirm it is yours.
+        We will email a 6-digit code to confirm your address. Your mobile number
+        is saved for your records only - we will not text it.
       </Text>
 
-      <AuthButton label="Create register" busy={submitting} onPress={handleSubmit(onSubmit)} />
+      <AuthButton label="Sign Up" busy={submitting} onPress={handleSubmit(onSubmit)} />
 
       <AuthLink
         lead="Already have a register?"
-        action="Sign in"
-        onPress={() => router.back()}
+        action="Log In"
+        onPress={() => goBack('/(auth)/login')}
         disabled={submitting}
       />
     </AuthPopup>

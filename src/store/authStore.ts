@@ -7,6 +7,9 @@ import {
   isCloudConfigured,
   isOfflineError,
   supabase,
+  // Referenced only from the commented PHONE-VERIFY blocks below. Kept on the
+  // import list on purpose, so re-enabling SMS auth is a matter of
+  // uncommenting one block rather than also remembering this line.
   toE164,
   toLocalPhone,
   type CloudProfile,
@@ -25,33 +28,53 @@ interface AuthState {
 
   /** Reads the stored session on startup. Called once by the splash screen. */
   restore: () => Promise<AuthStatus>;
-  /** Signs in with the mobile number and the 6-digit PIN. */
-  signIn: (phone: string, pin: string) => Promise<void>;
+  /** Signs in with the email address and the 6-digit PIN. */
+  signIn: (email: string, pin: string) => Promise<void>;
   /**
-   * Creates the account. The Supabase project has "Confirm phone" ON, so this
-   * sends an OTP and returns `{ needsOtp: true }` without a session - the
+   * Creates the account. The Supabase project has "Confirm email" ON, so this
+   * mails a code and returns `{ needsOtp: true }` without a session - the
    * caller must then collect the code and call `verifyOtp`.
+   *
+   * `phone` is information only: it travels in user metadata so the
+   * handle_new_user trigger can put it on the profile row, and is never
+   * verified. Empty string when the user did not give one.
    */
-  signUp: (name: string, phone: string, pin: string) => Promise<{ needsOtp: boolean }>;
-  /** Second step of signup: confirms the SMS code and completes the session. */
-  verifyOtp: (phone: string, code: string) => Promise<void>;
+  signUp: (
+    name: string,
+    email: string,
+    phone: string,
+    pin: string,
+  ) => Promise<{ needsOtp: boolean }>;
   /**
-   * Sends an SMS code: `signup` re-sends the confirmation for an account that
-   * is waiting on one, `reset` starts the forgotten-PIN flow for an existing
-   * number. Both land on the same verify screen.
+   * Second step of signup, and the proof-of-ownership step of a PIN reset:
+   * confirms the emailed code and completes the session.
+   *
+   * `purpose` picks the token type, and it is not cosmetic - Supabase issues a
+   * 'signup' token when confirming a new account and an 'email' token for the
+   * magic-link/OTP sign-in that the reset flow uses. Presenting the wrong type
+   * is rejected exactly like a wrong code.
    */
-  requestOtp: (phone: string, purpose: 'signup' | 'reset') => Promise<void>;
+  verifyOtp: (email: string, code: string, purpose: 'signup' | 'reset') => Promise<void>;
+  /**
+   * Mails a code: `signup` re-sends the confirmation for an account that is
+   * waiting on one, `reset` starts the forgotten-PIN flow for an existing
+   * address. Both land on the same verify screen.
+   */
+  requestOtp: (email: string, purpose: 'signup' | 'reset') => Promise<void>;
   /** Sets a new PIN for the signed-in user - the end of the reset flow. */
   updatePin: (pin: string) => Promise<void>;
   /**
-   * Saves the Profile screen's fields. `phone` is absent on purpose: it is the
-   * sign-in credential, owned by Supabase auth, and changing it needs an SMS
-   * confirmation rather than a local write. `join_date` is write-once and not
-   * editable anywhere.
+   * Saves the Profile screen's fields.
+   *
+   * `phone` is present now - it stopped being the sign-in credential in
+   * Phase 7, so it is an ordinary editable field. `email_id` is absent for the
+   * mirror-image reason: it is the credential, owned by Supabase auth, and
+   * moving an account to a new address needs a confirmation mail rather than a
+   * local write. `join_date` is write-once and not editable anywhere.
    */
   updateProfile: (patch: {
     name: string;
-    email_id: string | null;
+    phone: string | null;
     resi_address: string | null;
   }) => Promise<void>;
   signOut: () => Promise<void>;
@@ -66,19 +89,27 @@ function authMessage(error: AuthError | Error, fallback: string): string {
   if (isOfflineError(error)) return 'You are offline - check your connection and try again.';
   const message = error.message ?? '';
   if (/invalid login credentials/i.test(message)) {
-    return 'That mobile number or PIN is not correct.';
+    return 'That email address or PIN is not correct.';
+  }
+  // "Confirm email" is ON, so an account that never confirmed cannot sign in.
+  // Without this the generic message sends the user hunting for a typo.
+  if (/email not confirmed|not confirmed/i.test(message)) {
+    return 'Please confirm your email first - check your inbox for the code.';
   }
   // signInWithOtp with shouldCreateUser:false reports an unknown number this
   // way; "signups not allowed" would mean nothing to the person reading it.
   if (/signups not allowed|user not found/i.test(message)) {
-    return 'No register found for that mobile number. Please create one instead.';
+    return 'No register found for that email address. Please create one instead.';
   }
   if (/for security purposes|rate limit|too many/i.test(message)) {
     return 'Too many attempts. Please wait a minute and try again.';
   }
   if (/already registered|already exists|user already/i.test(message)) {
-    return 'That mobile number already has a register. Please sign in instead.';
+    return 'That email address already has a register. Please sign in instead.';
   }
+  // Supabase returns the identical otp_expired / "Token has expired or is
+  // invalid" for a wrong code and an expired one - verified directly against
+  // /auth/v1/verify - so one message for both is honest rather than lazy.
   if (/invalid otp|token has expired|token is invalid|expired/i.test(message)) {
     return 'That code is wrong or has expired. Please ask for a new one.';
   }
@@ -102,10 +133,17 @@ async function syncProfileToLocal(cloudSession: SupabaseSession): Promise<User> 
     .maybeSingle<CloudProfile>();
 
   const meta = (authUser.user_metadata ?? {}) as { name?: string; phone?: string };
+  // Phone is information now, so it may legitimately be absent - toLocalPhone
+  // on an empty string would store '' rather than NULL, which v5 and 0003 both
+  // went out of their way to stop.
+  const rawPhone = authUser.phone || meta.phone || '';
   const profile: Parameters<typeof upsertUserFromProfile>[0] = data ?? {
     id: authUser.id,
     name: meta.name?.trim() || 'Saathi user',
-    phone: toLocalPhone(authUser.phone ?? meta.phone ?? ''),
+    phone: rawPhone ? toLocalPhone(rawPhone) : null,
+    // The credential. authUser.email is the confirmed address, so it is
+    // preferred over anything the profiles row happens to hold.
+    email_id: authUser.email ?? null,
     status: 'active',
   };
 
@@ -115,6 +153,10 @@ async function syncProfileToLocal(cloudSession: SupabaseSession): Promise<User> 
   // move a join date that exists.
   return upsertUserFromProfile({
     ...profile,
+    // Even when the profiles row was read successfully, the confirmed address
+    // on the auth user wins - that is the one the person actually signs in
+    // with, and 0003 only backfills email_id for rows created after it ran.
+    email_id: authUser.email ?? profile.email_id ?? null,
     join_date: authUser.created_at ? toDbStamp(authUser.created_at) : null,
   });
 }
@@ -198,7 +240,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     return 'authenticated';
   },
 
-  signIn: async (phone, pin) => {
+  signIn: async (email, pin) => {
     set({ error: null });
     if (!isCloudConfigured()) {
       set({ error: CLOUD_MISSING });
@@ -206,9 +248,15 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
     try {
       const { data, error } = await supabase.auth.signInWithPassword({
-        phone: toE164(phone),
+        email: email.trim().toLowerCase(),
         password: pin,
       });
+      // ---- PHONE-VERIFY (kept for future) ---------------------------------
+      // const { data, error } = await supabase.auth.signInWithPassword({
+      //   phone: toE164(phone),
+      //   password: pin,
+      // });
+      // ---------------------------------------------------------------------
       if (error) throw error;
       if (!data.session) throw new Error('Could not sign in');
 
@@ -220,7 +268,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  signUp: async (name, phone, pin) => {
+  signUp: async (name, email, phone, pin) => {
     set({ error: null });
     if (!isCloudConfigured()) {
       set({ error: CLOUD_MISSING });
@@ -228,15 +276,23 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
     try {
       const { data, error } = await supabase.auth.signUp({
-        phone: toE164(phone),
+        email: email.trim().toLowerCase(),
         password: pin,
-        // handle_new_user() reads these out of raw_user_meta_data to build
-        // the profiles row, so the name must travel with the signup call.
-        options: { data: { name: name.trim(), phone } },
+        // handle_new_user() reads these out of raw_user_meta_data to build the
+        // profiles row, so the name must travel with the signup call. `phone`
+        // rides along as information only - 0003 stores NULL when it is blank.
+        options: { data: { name: name.trim(), phone: phone.trim() || null } },
       });
+      // ---- PHONE-VERIFY (kept for future) ---------------------------------
+      // const { data, error } = await supabase.auth.signUp({
+      //   phone: toE164(phone),
+      //   password: pin,
+      //   options: { data: { name: name.trim(), phone } },
+      // });
+      // ---------------------------------------------------------------------
       if (error) throw error;
 
-      // With "Confirm phone" ON there is no session yet - verifyOtp finishes
+      // With "Confirm email" ON there is no session yet - verifyOtp finishes
       // the job. The other branch is kept so turning confirmation off works.
       if (!data.session) return { needsOtp: true };
 
@@ -249,7 +305,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  verifyOtp: async (phone, code) => {
+  verifyOtp: async (email, code, purpose) => {
     set({ error: null });
     if (!isCloudConfigured()) {
       set({ error: CLOUD_MISSING });
@@ -257,10 +313,19 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
     try {
       const { data, error } = await supabase.auth.verifyOtp({
-        phone: toE164(phone),
+        email: email.trim().toLowerCase(),
         token: code,
-        type: 'sms',
+        // signUp issues a 'signup' token; signInWithOtp (the reset path)
+        // issues an 'email' one. They are not interchangeable.
+        type: purpose === 'signup' ? 'signup' : 'email',
       });
+      // ---- PHONE-VERIFY (kept for future) ---------------------------------
+      // const { data, error } = await supabase.auth.verifyOtp({
+      //   phone: toE164(phone),
+      //   token: code,
+      //   type: 'sms',
+      // });
+      // ---------------------------------------------------------------------
       if (error) throw error;
       if (!data.session) throw new Error('Could not confirm that code');
 
@@ -272,20 +337,30 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  requestOtp: async (phone, purpose) => {
+  requestOtp: async (email, purpose) => {
     set({ error: null });
     if (!isCloudConfigured()) {
       set({ error: CLOUD_MISSING });
       throw new Error(CLOUD_MISSING);
     }
     try {
-      const target = toE164(phone);
+      const target = email.trim().toLowerCase();
       const { error } =
         purpose === 'signup'
-          ? await supabase.auth.resend({ type: 'sms', phone: target })
-          : // shouldCreateUser: false so a typo'd number cannot quietly mint
+          ? await supabase.auth.resend({ type: 'signup', email: target })
+          : // shouldCreateUser: false so a typo'd address cannot quietly mint
             // an empty account on the way to a PIN reset.
-            await supabase.auth.signInWithOtp({ phone: target, options: { shouldCreateUser: false } });
+            await supabase.auth.signInWithOtp({ email: target, options: { shouldCreateUser: false } });
+      // ---- PHONE-VERIFY (kept for future) -----------------------------------
+      // const target = toE164(phone);
+      // const { error } =
+      //   purpose === 'signup'
+      //     ? await supabase.auth.resend({ type: 'sms', phone: target })
+      //     : await supabase.auth.signInWithOtp({
+      //         phone: target,
+      //         options: { shouldCreateUser: false },
+      //       });
+      // -----------------------------------------------------------------------
       if (error) throw error;
     } catch (e) {
       const message = authMessage(e as Error, 'Could not send the code');

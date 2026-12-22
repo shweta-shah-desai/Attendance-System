@@ -57,6 +57,30 @@ export default function RootLayout() {
           />
           <Stack.Screen name="admin/employees" options={{ animation: 'slide_from_right' }} />
           <Stack.Screen name="admin/saathi/[id]" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen
+            name="reports/monthly-attendance"
+            options={{ animation: 'slide_from_right' }}
+          />
+          <Stack.Screen
+            name="reports/saathi-count"
+            options={{ animation: 'slide_from_right' }}
+          />
+          <Stack.Screen
+            name="payment/auto-calculation"
+            options={{ animation: 'slide_from_right' }}
+          />
+          <Stack.Screen
+            name="payment/manual-payment"
+            options={{ animation: 'slide_from_right' }}
+          />
+          <Stack.Screen
+            name="payment/advance"
+            options={{ animation: 'slide_from_right' }}
+          />
+          <Stack.Screen
+            name="reports/payment"
+            options={{ animation: 'slide_from_right' }}
+          />
           <Stack.Screen name="holidays" options={{ animation: 'slide_from_right' }} />
           <Stack.Screen name="profile" options={{ animation: 'slide_from_right' }} />
         </Stack>

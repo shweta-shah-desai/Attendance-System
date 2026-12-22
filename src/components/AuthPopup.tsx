@@ -18,7 +18,7 @@ import { IndiaFlag } from './IndiaFlag';
 import { colors } from '../constants/colors';
 import { radius, spacing, shadow, MIN_TOUCH } from '../constants/spacing';
 import { typography } from '../constants/typography';
-import { sanitizePhone, sanitizePin } from '../utils/validators';
+import { sanitizeEmail, sanitizePhone, sanitizePin } from '../utils/validators';
 
 /** White wordmark - these screens sit on the brand band. See scripts/build-logos.mjs. */
 const LOGO = require('../../assets/images/logo-on-dark.png');
@@ -117,7 +117,7 @@ export function AuthPopup({
   );
 }
 
-type NumericFieldProps = {
+type TextFieldProps = {
   value: string;
   onChangeText: (next: string) => void;
   onBlur?: () => void;
@@ -125,8 +125,40 @@ type NumericFieldProps = {
   label: string;
 } & Pick<TextInputProps, 'placeholder' | 'returnKeyType' | 'onSubmitEditing' | 'autoFocus'>;
 
+/**
+ * The sign-in credential since Phase 7 (version_nov26.md).
+ *
+ * autoCapitalize and autoCorrect are both off deliberately: a phone keyboard
+ * that capitalises the first letter turns "name@x.com" into "Name@x.com", and
+ * while Supabase lowercases addresses on lookup, the value shown back to the
+ * user should match what they typed.
+ */
+export function EmailField({ value, onChangeText, onBlur, error, label, ...rest }: TextFieldProps) {
+  return (
+    <>
+      <Text style={authStyles.label}>{label}</Text>
+      <TextInput
+        value={value}
+        onChangeText={(t) => onChangeText(sanitizeEmail(t))}
+        onBlur={onBlur}
+        placeholder="e.g. name@example.com"
+        placeholderTextColor={colors.textDisabled}
+        autoCapitalize="none"
+        autoCorrect={false}
+        keyboardType="email-address"
+        textContentType="emailAddress"
+        maxLength={120}
+        style={[authStyles.input, !!error && authStyles.inputError]}
+        accessibilityLabel={label}
+        {...rest}
+      />
+      <FieldError message={error} />
+    </>
+  );
+}
+
 /** The +91 prefix row - the number is stored as 10 digits, prefix and all. */
-export function PhoneField({ value, onChangeText, onBlur, error, label, ...rest }: NumericFieldProps) {
+export function PhoneField({ value, onChangeText, onBlur, error, label, ...rest }: TextFieldProps) {
   return (
     <>
       <Text style={authStyles.label}>{label}</Text>
@@ -165,7 +197,7 @@ export function CodeField({
   label,
   secure = true,
   ...rest
-}: NumericFieldProps & { secure?: boolean }) {
+}: TextFieldProps & { secure?: boolean }) {
   return (
     <>
       <Text style={authStyles.label}>{label}</Text>

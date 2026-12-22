@@ -33,7 +33,13 @@ import { isCloudConfigured, isOfflineError, supabase } from './supabase';
 interface TableSpec {
   local: SyncTable;
   /** Supabase owns identity, so local `users` is cloud `profiles`. */
-  remote: 'profiles' | 'employees' | 'attendance';
+  remote:
+    | 'profiles'
+    | 'employees'
+    | 'employee_services'
+    | 'attendance'
+    | 'attendance_payout'
+    | 'advance_payment';
   /**
    * Columns both sides share. Deliberately excluded:
    * - `pending_sync` is this device's queue, meaningless to anyone else
@@ -42,6 +48,15 @@ interface TableSpec {
    * - `profiles` has no `deleted_at` - an account is deleted through auth
    */
   columns: string[];
+  /**
+   * Columns the cloud stores as `numeric`. PostgREST serialises those as JSON
+   * *strings* so no precision is lost in transit, which means a pulled
+   * `calc_payout` arrives as "7200.00" rather than 7200. SQLite's REAL
+   * affinity would quietly coerce it on the way in, but a screen comparing a
+   * pulled value against a freshly computed one would be comparing a string to
+   * a number, so they are converted here instead of relying on that.
+   */
+  numeric?: string[];
 }
 
 /** Push order is parents first; pull reuses it so a child never lands early. */
@@ -62,12 +77,27 @@ const SPECS: TableSpec[] = [
       'resi_address',
       'status',
       'remarks',
-      'start_date',
-      'end_date',
-      'wage_type',
-      'wage_amt',
       'deleted_at',
     ],
+  },
+  // Straight after employees, which it REFERENCES. Since v8 this carries the
+  // wage that used to be two columns on the row above.
+  {
+    local: 'employee_services',
+    remote: 'employee_services',
+    columns: [
+      'id',
+      'owner_id',
+      'emp_id',
+      'service_name',
+      'wage_amt',
+      'wage_type',
+      // v10: the Kaam period belongs to the service now.
+      'start_date',
+      'end_date',
+      'deleted_at',
+    ],
+    numeric: ['wage_amt'],
   },
   {
     local: 'attendance',
@@ -76,6 +106,9 @@ const SPECS: TableSpec[] = [
       'id',
       'owner_id',
       'emp_id',
+      // v11: a day is one mark per job, so the name is part of what
+      // identifies it.
+      'service_name',
       'date',
       'time_in',
       'time_out',
@@ -84,6 +117,58 @@ const SPECS: TableSpec[] = [
       'entry_type',
       'deleted_at',
     ],
+  },
+  // Then the two money tables. Both REFERENCE employees and nothing references
+  // them, so they have no children of their own to wait for.
+  {
+    local: 'attendance_payout',
+    remote: 'attendance_payout',
+    columns: [
+      'id',
+      'owner_id',
+      'emp_id',
+      // v9: a line is per service, so the name is part of what identifies it.
+      'service_name',
+      'month',
+      'year',
+      'present_days',
+      'wage_amt',
+      'wage_type',
+      'calc_payout',
+      // v12: the two adjustments between what was calculated and what is owed.
+      'adv_amt',
+      'extra_amt',
+      'actual_payout',
+      'deleted_at',
+    ],
+    numeric: [
+      'present_days',
+      'wage_amt',
+      'calc_payout',
+      'adv_amt',
+      'extra_amt',
+      'actual_payout',
+    ],
+  },
+  // v12. After attendance_payout rather than before it only because the two
+  // are independent: an advance row is read by Auto Calculation to fill a
+  // line's `adv_amt`, but neither table points at the other, so a pull that
+  // lands them in either order is consistent.
+  {
+    local: 'advance_payment',
+    remote: 'advance_payment',
+    columns: [
+      'id',
+      'owner_id',
+      'emp_id',
+      'service_name',
+      'month',
+      'year',
+      'adv_amt',
+      'wage_amt',
+      'deleted_at',
+    ],
+    numeric: ['adv_amt', 'wage_amt'],
   },
 ];
 
@@ -307,6 +392,11 @@ async function pullTable(spec: TableSpec, uid: string): Promise<number> {
 function toLocal(spec: TableSpec, row: Row): Row {
   const out: Row = {};
   for (const c of spec.columns) out[c] = row[c] ?? null;
+  for (const c of spec.numeric ?? []) {
+    // A null stays null: `actual_payout` being empty is the record that nothing
+    // has been handed over yet, which is not the same fact as zero.
+    if (out[c] != null) out[c] = Number(out[c]);
+  }
   for (const c of ['created_at', 'updated_at', 'deleted_at']) {
     const v = row[c];
     out[c] = typeof v === 'string' ? toDbStamp(v) : null;

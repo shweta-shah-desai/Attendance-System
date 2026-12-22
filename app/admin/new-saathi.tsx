@@ -23,12 +23,17 @@ import {
   Loader,
   SaathiRow,
   ScreenHeader,
+  ServicesEditor,
+  newServiceDraft,
   type DropdownOption,
+  type ServiceDraft,
+  type ServiceDraftError,
 } from '../../src/components';
 import { colors, tints } from '../../src/constants/colors';
 import { radius, spacing, MIN_TOUCH } from '../../src/constants/spacing';
 import { typography } from '../../src/constants/typography';
 import { createEmployee, findEmployeeByPhone } from '../../src/db/queries/employees';
+import { replaceServices } from '../../src/db/queries/employee-services';
 import { scheduleSync } from '../../src/services/sync';
 import { useAuth } from '../../src/hooks/useAuth';
 import { useWorkingSaathi } from '../../src/hooks/useEmployees';
@@ -39,28 +44,31 @@ import {
   sanitizeAmount,
   sanitizeName,
   sanitizePhone,
+  validateServiceDrafts,
   type EmployeeForm,
 } from '../../src/utils/validators';
+
+/** A service row as the editor holds it, as the query wants it. */
+const toNewService = (row: ServiceDraft) => ({
+  service_name: row.service_name.trim(),
+  wage_amt: Number(row.wage_amt),
+  wage_type: row.wage_type,
+  // Kaam From / Kaam Till belong to the service since v10. `fromUi` turns the
+  // dd/mm/yyyy the form holds into the YYYY-MM-DD the column stores, and ''
+  // into null - open at that end.
+  start_date: fromUi(row.start_date),
+  end_date: fromUi(row.end_date),
+});
 
 /** Field defaults - also what Cancel resets the form back to. */
 const DEFAULTS: EmployeeForm = {
   name: '',
   phone: '',
   address: '',
-  wage_type: 'Monthly',
-  wage_amt: '',
   remarks: '',
-  start_date: '',
-  end_date: '',
   status: 'active',
 };
 
-/** Spec wording: Monthly / Rokadi (Daily) / Bi-weekly, default Monthly. */
-const WAGE_TYPE_OPTIONS: ReadonlyArray<DropdownOption<EmployeeForm['wage_type']>> = [
-  { value: 'Monthly', label: 'Monthly', hint: wageTypeHelp.Monthly },
-  { value: 'Rokadi', label: 'Rokadi (Daily)', hint: wageTypeHelp.Rokadi },
-  { value: 'Bi-weekly', label: 'Bi-weekly', hint: wageTypeHelp['Bi-weekly'] },
-];
 
 /** employees.status is active/inactive in the table, Working/Not Working here. */
 const STATUS_OPTIONS: ReadonlyArray<DropdownOption<EmployeeForm['status']>> = [
@@ -73,11 +81,7 @@ const FIELD_ORDER: Array<{ key: keyof EmployeeForm; label: string }> = [
   { key: 'name', label: 'Name' },
   { key: 'phone', label: 'Phone' },
   { key: 'address', label: 'Address' },
-  { key: 'wage_type', label: 'Wages Type' },
-  { key: 'wage_amt', label: 'Wages Amount' },
   { key: 'remarks', label: 'Remarks' },
-  { key: 'start_date', label: 'Kaam From' },
-  { key: 'end_date', label: 'Kaam Till' },
   { key: 'status', label: 'Status' },
 ];
 
@@ -109,6 +113,16 @@ export default function NewSaathiScreen() {
   const focusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<ScrollView>(null);
 
+  /**
+   * The Saathi's services (v8), held beside the form rather than inside it.
+   *
+   * It starts with one blank row because a Saathi must have at least one
+   * service to be payable, and "All" is suggested first in the editor for the
+   * household that does not want to break the work up.
+   */
+  const [services, setServices] = useState<ServiceDraft[]>([newServiceDraft()]);
+  const [serviceErrors, setServiceErrors] = useState<Record<string, ServiceDraftError>>({});
+
   const {
     control,
     handleSubmit,
@@ -122,10 +136,6 @@ export default function NewSaathiScreen() {
     mode: 'onTouched',
   });
 
-  // Kaam From / Kaam Till bound each other's calendar, so an impossible range
-  // cannot be picked in the first place.
-  const kaamFrom = watch('start_date') ?? '';
-  const kaamTill = watch('end_date') ?? '';
   const address = watch('address') ?? '';
   const remarks = watch('remarks') ?? '';
 
@@ -153,6 +163,8 @@ export default function NewSaathiScreen() {
 
   const clearForm = () => {
     reset(DEFAULTS);
+    setServices([newServiceDraft()]);
+    setServiceErrors({});
     setShowSummary(false);
     setSaveError(null);
   };
@@ -160,6 +172,18 @@ export default function NewSaathiScreen() {
   const onValid = async (values: EmployeeForm) => {
     setShowSummary(false);
     setSaveError(null);
+
+    // The service list is not part of the resolver, so it is checked here -
+    // before the Saathi row is written, because a Saathi saved without a wage
+    // is worse than one not saved at all.
+    const serviceProblem = validateServiceDrafts(services);
+    setServiceErrors(serviceProblem?.errors ?? {});
+    if (serviceProblem) {
+      setSaveError(serviceProblem.message);
+      setShowSummary(true);
+      return;
+    }
+
     setSaving(true);
     try {
       const phone = values.phone?.trim() ?? '';
@@ -182,18 +206,30 @@ export default function NewSaathiScreen() {
         return;
       }
 
-      await createEmployee({
+      const empId = await createEmployee({
         name: values.name.trim(),
         phone,
         resi_address: values.address?.trim() || null,
         status: values.status,
         remarks: values.remarks?.trim() || null,
-        start_date: fromUi(values.start_date),
-        end_date: fromUi(values.end_date),
-        wage_type: values.wage_type,
-        wage_amt: Number(values.wage_amt),
         owner_id: user.id,
       });
+
+      // Straight after the Saathi, never skipped: since v8 the wage lives on
+      // `employee_services`, so a Saathi without this call has no wage, cannot
+      // be paid, and nothing would report it. The list was validated above, so
+      // the only way this throws now is a database failure - which leaves a
+      // wage-less Saathi behind, hence the explicit message.
+      try {
+        await replaceServices(empId, user.id, services.map(toNewService));
+      } catch (e) {
+        throw new Error(
+          values.name.trim() +
+            ' was saved, but their services were not: ' +
+            (e instanceof Error ? e.message : 'unknown error') +
+            '. Add the wage on their details page.',
+        );
+      }
 
       // Fire-and-forget: the row is already safe in SQLite, and the hero's
       // sync line is where its upload reports in.
@@ -352,49 +388,26 @@ export default function NewSaathiScreen() {
               />
             </Field>
 
-            <Field label="Wages Type" required error={errors.wage_type?.message}>
-              <Controller
-                control={control}
-                name="wage_type"
-                render={({ field: { value, onChange } }) => (
-                  <Dropdown
-                    title="Wages Type"
-                    value={value}
-                    options={WAGE_TYPE_OPTIONS}
-                    onChange={onChange}
-                    invalid={!!errors.wage_type}
-                  />
-                )}
-              />
-            </Field>
+            <View style={styles.servicesHead}>
+              <Text style={styles.servicesTitle}>
+                Services &amp; Wages<Text style={styles.servicesStar}> *</Text>
+              </Text>
+              <Text style={styles.servicesHint}>
+                What this Saathi is paid to do, what it pays, and when they do it.
+                Add one line per job - the wages add up, and every job is paid for
+                the days marked inside its own Kaam period.
+              </Text>
+            </View>
 
-            <Field
-              label="Wages Amount"
-              required
-              hint={'In rupees, no paise - ' + wageTypeHelp[watch('wage_type')].toLowerCase()}
-              error={errors.wage_amt?.message}
-            >
-              <Controller
-                control={control}
-                name="wage_amt"
-                render={({ field: { value, onChange, onBlur } }) => (
-                  <View style={[styles.amountRow, errors.wage_amt && styles.inputError]}>
-                    <Text style={styles.rupee}>{'₹'}</Text>
-                    <TextInput
-                      value={value}
-                      onChangeText={(t) => onChange(sanitizeAmount(t))}
-                      onBlur={onBlur}
-                      placeholder="0"
-                      placeholderTextColor={colors.textDisabled}
-                      keyboardType="number-pad"
-                      maxLength={7}
-                      style={styles.amountInput}
-                      accessibilityLabel="Wages Amount"
-                    />
-                  </View>
-                )}
-              />
-            </Field>
+            <ServicesEditor
+              value={services}
+              onChange={(next) => {
+                setServices(next);
+                setSaveError(null);
+              }}
+              errors={serviceErrors}
+              disabled={saving}
+            />
 
             <Field
               label="Remarks"
@@ -420,42 +433,9 @@ export default function NewSaathiScreen() {
               />
             </Field>
 
-            <View style={styles.dateRow}>
-              <View style={styles.dateCol}>
-                <Field label="Kaam From" error={errors.start_date?.message}>
-                  <Controller
-                    control={control}
-                    name="start_date"
-                    render={({ field: { value, onChange } }) => (
-                      <DateField
-                        title="Kaam From"
-                        value={value ?? ''}
-                        onChange={onChange}
-                        maxDate={kaamTill || undefined}
-                        invalid={!!errors.start_date}
-                      />
-                    )}
-                  />
-                </Field>
-              </View>
-              <View style={styles.dateCol}>
-                <Field label="Kaam Till" error={errors.end_date?.message}>
-                  <Controller
-                    control={control}
-                    name="end_date"
-                    render={({ field: { value, onChange } }) => (
-                      <DateField
-                        title="Kaam Till"
-                        value={value ?? ''}
-                        onChange={onChange}
-                        minDate={kaamFrom || undefined}
-                        invalid={!!errors.end_date}
-                      />
-                    )}
-                  />
-                </Field>
-              </View>
-            </View>
+            {/* Kaam From / Kaam Till are not here any more: since v10 the
+                period belongs to the job, so each service card carries its own
+                pair. See src/components/ServicesEditor.tsx. */}
 
             <Field label="Status" error={errors.status?.message}>
               <Controller
@@ -594,6 +574,11 @@ const styles = StyleSheet.create({
   errorBannerHead: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   errorBannerTitle: { ...typography.bodyStrong, color: colors.error, fontSize: 15, flex: 1 },
   errorBannerLine: { ...typography.caption, color: colors.error, marginLeft: spacing.xl },
+
+  servicesHead: { marginTop: spacing.xl },
+  servicesTitle: { ...typography.captionStrong, fontSize: 14 },
+  servicesStar: { color: colors.error, fontWeight: '700' },
+  servicesHint: { ...typography.caption, fontSize: 12, marginTop: 2, lineHeight: 18 },
 
   input: {
     minHeight: MIN_TOUCH,

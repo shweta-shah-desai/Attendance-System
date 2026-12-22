@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Text } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
+import { goBack } from '../../src/utils/navigation';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import {
@@ -14,20 +15,24 @@ import {
 import { useAuth } from '../../src/hooks/useAuth';
 import { otpSchema, type OtpForm } from '../../src/utils/validators';
 
-/** Seconds before "Send a new code" becomes tappable - each resend costs an SMS. */
+/** Seconds before "Send a new code" becomes tappable - stops mail-flooding. */
 const RESEND_AFTER_S = 45;
 
 /**
- * SMS code step, shared by signup and the forgotten-PIN reset.
+ * Emailed code step, shared by signup and the forgotten-PIN reset.
  *
- * The Supabase project has "Confirm phone" ON with a real SMS provider, so a
- * signup has no session until the code is confirmed here; the reset flow uses
- * the same code as its proof of ownership. `purpose` decides where success
- * goes: straight to Home for a signup, on to the new-PIN screen for a reset.
+ * The Supabase project has "Confirm email" ON, so a signup has no session
+ * until the code is confirmed here; the reset flow uses the same code as its
+ * proof of ownership. `purpose` decides two things: where success goes -
+ * straight to Home for a signup, on to the new-PIN screen for a reset - and
+ * which token type is presented, since Supabase issues a 'signup' token for a
+ * new account and an 'email' one for the reset's OTP sign-in.
+ *
+ * This was an SMS step until Phase 7; see version_nov26.md.
  */
 export default function VerifyScreen() {
-  const { phone = '', purpose = 'signup' } = useLocalSearchParams<{
-    phone?: string;
+  const { email = '', purpose = 'signup' } = useLocalSearchParams<{
+    email?: string;
     purpose?: 'signup' | 'reset';
   }>();
   const isReset = purpose === 'reset';
@@ -65,7 +70,7 @@ export default function VerifyScreen() {
     setFormError(null);
     setNotice(null);
     try {
-      await verifyOtp(phone, values.code);
+      await verifyOtp(email, values.code, isReset ? 'reset' : 'signup');
       // A verified reset is signed in but still holds the old PIN, so it must
       // not land on Home before the new one is set.
       router.replace(isReset ? '/(auth)/reset-pin' : '/(tabs)/home');
@@ -80,7 +85,7 @@ export default function VerifyScreen() {
     setFormError(null);
     setNotice(null);
     try {
-      await requestOtp(phone, isReset ? 'reset' : 'signup');
+      await requestOtp(email, isReset ? 'reset' : 'signup');
       setCooldown(RESEND_AFTER_S);
       setNotice('A new code is on its way.');
     } catch (e) {
@@ -91,17 +96,17 @@ export default function VerifyScreen() {
   return (
     <AuthPopup
       open
-      onCancel={() => router.back()}
+      onCancel={() => goBack('/(auth)/login')}
       cancelLabel="Cancel confirmation"
-      title="Confirm your number"
-      subtitle={`Enter the 6-digit code we texted to +91 ${phone}.`}
+      title="Confirm your email"
+      subtitle={`Enter the 6-digit code we emailed to ${email}.`}
     >
       <Controller
         control={control}
         name="code"
         render={({ field: { value, onChange, onBlur } }) => (
           <CodeField
-            label="SMS code"
+            label="Email code"
             placeholder="------"
             secure={false}
             autoFocus

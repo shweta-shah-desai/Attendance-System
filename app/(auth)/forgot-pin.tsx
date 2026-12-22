@@ -1,27 +1,31 @@
 import React, { useState } from 'react';
 import { Text } from 'react-native';
 import { router } from 'expo-router';
+import { goBack } from '../../src/utils/navigation';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import {
   AuthButton,
   AuthLink,
   AuthPopup,
+  EmailField,
   FieldError,
-  PhoneField,
   authStyles,
 } from '../../src/components';
 import { useAuth } from '../../src/hooks/useAuth';
-import { phoneOnlySchema, type PhoneOnlyForm } from '../../src/utils/validators';
+import { emailOnlySchema, type EmailOnlyForm } from '../../src/utils/validators';
 
 /**
- * Forgotten PIN, step one: confirm which number to text.
+ * Forgotten PIN, step one: confirm which address to mail.
  *
- * The conversion plan expected this to be a dead end with an apology, because
- * it assumed no SMS provider. The project does have one, so the PIN is
- * genuinely recoverable: an SMS code proves the number is yours, and the next
- * two screens take a new PIN. `shouldCreateUser` is off in the store, so an
- * unknown number is reported as such instead of quietly creating a register.
+ * The PIN is genuinely recoverable: an emailed code proves the address is
+ * yours, and the next two screens take a new PIN. `shouldCreateUser` is off in
+ * the store, so an unknown address is reported as such instead of quietly
+ * creating a register.
+ *
+ * This used to text the code. Phase 7 moved it to email along with the rest of
+ * auth - see version_nov26.md - which also makes it the one flow that was
+ * completely unusable before, since no SMS was ever delivered.
  */
 export default function ForgotPinScreen() {
   const { requestOtp } = useAuth();
@@ -32,20 +36,20 @@ export default function ForgotPinScreen() {
     control,
     handleSubmit,
     formState: { errors },
-  } = useForm<PhoneOnlyForm>({
-    resolver: zodResolver(phoneOnlySchema),
-    defaultValues: { phone: '' },
+  } = useForm<EmailOnlyForm>({
+    resolver: zodResolver(emailOnlySchema),
+    defaultValues: { email: '' },
     mode: 'onTouched',
   });
 
-  const onSubmit = async (values: PhoneOnlyForm) => {
+  const onSubmit = async (values: EmailOnlyForm) => {
     setSubmitting(true);
     setFormError(null);
     try {
-      await requestOtp(values.phone, 'reset');
+      await requestOtp(values.email, 'reset');
       router.replace({
         pathname: '/(auth)/verify',
-        params: { phone: values.phone, purpose: 'reset' },
+        params: { email: values.email, purpose: 'reset' },
       });
     } catch (e) {
       setFormError(e instanceof Error ? e.message : 'Could not send the code.');
@@ -57,21 +61,21 @@ export default function ForgotPinScreen() {
   return (
     <AuthPopup
       open
-      onCancel={() => router.back()}
+      onCancel={() => goBack('/(auth)/login')}
       cancelLabel="Cancel PIN reset"
       title="Forgot your PIN?"
-      subtitle="We will text a code to your registered mobile number so you can set a new PIN."
+      subtitle="We will email a code to your registered address so you can set a new PIN."
     >
       <Controller
         control={control}
-        name="phone"
+        name="email"
         render={({ field: { value, onChange, onBlur } }) => (
-          <PhoneField
-            label="Registered mobile number"
+          <EmailField
+            label="Registered email address"
             value={value}
             onChangeText={onChange}
             onBlur={onBlur}
-            error={errors.phone?.message}
+            error={errors.email?.message}
             returnKeyType="done"
             onSubmitEditing={handleSubmit(onSubmit)}
           />
@@ -86,7 +90,7 @@ export default function ForgotPinScreen() {
 
       <AuthButton label="Send code" busy={submitting} onPress={handleSubmit(onSubmit)} />
 
-      <AuthLink action="Back to sign in" onPress={() => router.back()} disabled={submitting} />
+      <AuthLink action="Back to Log In" onPress={() => goBack('/(auth)/login')} disabled={submitting} />
     </AuthPopup>
   );
 }

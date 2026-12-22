@@ -73,6 +73,23 @@ export const monthEnd = (month: string): string =>
   dayjs(`${month}-01`).endOf('month').format(DB_DATE);
 export const daysInMonth = (month: string): number => dayjs(`${month}-01`).daysInMonth();
 
+/**
+ * 'YYYY-MM' -> the two integer columns `attendance_payout` and
+ * `advance_payment` store a month as.
+ *
+ * It throws rather than returning NaN, because both callers use the result as
+ * a key: a year of NaN would silently read and write a month that no screen
+ * can ever reach again.
+ */
+export const splitMonth = (month: string): { year: number; month: number } => {
+  const year = Number(month.slice(0, 4));
+  const m = Number(month.slice(5, 7));
+  if (!Number.isInteger(year) || !Number.isInteger(m) || m < 1 || m > 12) {
+    throw new Error('That month could not be read. Please pick it again.');
+  }
+  return { year, month: m };
+};
+
 export const addDays = (d: string, delta: number): string =>
   dayjs(d, DB_DATE).add(delta, 'day').format(DB_DATE);
 

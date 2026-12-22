@@ -7,16 +7,20 @@ import {
   AuthLink,
   AuthPopup,
   CodeField,
+  EmailField,
   FieldError,
-  PhoneField,
 } from '../../src/components';
 import { useAuth } from '../../src/hooks/useAuth';
 import { loginSchema, type LoginForm } from '../../src/utils/validators';
 
-const EMPTY: LoginForm = { phone: '', pin: '' };
+const EMPTY: LoginForm = { email: '', pin: '' };
 
 /**
- * Sign-in: 10-digit Indian mobile + the 6-digit account PIN.
+ * Sign-in: email address + the 6-digit account PIN.
+ *
+ * Email replaced the mobile number as the credential in Phase 7 because SMS to
+ * +91 never arrived - Twilio accepted it and the carrier filtered it, for want
+ * of TRAI/DLT registration. See version_nov26.md.
  *
  * This screen no longer creates accounts. The old rule - an unknown number
  * silently becomes a new register - is unsafe against a cloud database, where
@@ -51,7 +55,7 @@ export default function LoginScreen() {
     setSubmitting(true);
     setFormError(null);
     try {
-      await signIn(values.phone, values.pin);
+      await signIn(values.email, values.pin);
       router.replace('/(tabs)/home');
     } catch (e) {
       // authStore already separates a wrong PIN from an outage; one generic
@@ -68,23 +72,40 @@ export default function LoginScreen() {
       onCancel={cancel}
       cancelLabel="Cancel login"
       title="Welcome"
-      subtitle="Enter your mobile number and PIN to open your attendance register."
-      reopen={{ label: 'LogIn', icon: 'login', onPress: () => setPopupOpen(true) }}
+      subtitle="Enter your email and PIN to open your attendance register."
+      reopen={{ label: 'Log In', icon: 'login', onPress: () => setPopupOpen(true) }}
     >
       <Controller
         control={control}
-        name="phone"
+        name="email"
         render={({ field: { value, onChange, onBlur } }) => (
-          <PhoneField
-            label="Mobile number"
+          <EmailField
+            label="Email address"
             value={value}
             onChangeText={onChange}
             onBlur={onBlur}
-            error={errors.phone?.message}
+            error={errors.email?.message}
             returnKeyType="next"
           />
         )}
       />
+
+      {/* ---- PHONE-VERIFY (kept for future) ----------------------------
+          <Controller
+            control={control}
+            name="phone"
+            render={({ field: { value, onChange, onBlur } }) => (
+              <PhoneField
+                label="Mobile number"
+                value={value}
+                onChangeText={onChange}
+                onBlur={onBlur}
+                error={errors.phone?.message}
+                returnKeyType="next"
+              />
+            )}
+          />
+      ------------------------------------------------------------------ */}
 
       <Controller
         control={control}
@@ -105,11 +126,11 @@ export default function LoginScreen() {
 
       <FieldError message={formError ?? undefined} />
 
-      <AuthButton label="LogIn" busy={submitting} onPress={handleSubmit(onSubmit)} />
+      <AuthButton label="Log In" busy={submitting} onPress={handleSubmit(onSubmit)} />
 
       <AuthLink
         lead="New here?"
-        action="Create your register"
+        action="Sign Up"
         onPress={() => router.push('/(auth)/signup')}
         disabled={submitting}
       />

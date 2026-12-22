@@ -5,7 +5,7 @@ import { Loader } from '../src/components';
 import { colors } from '../src/constants/colors';
 import { spacing } from '../src/constants/spacing';
 import { typography } from '../src/constants/typography';
-import { initDatabase } from '../src/db/client';
+import { DB_LOCKED_MESSAGE, initDatabase } from '../src/db/client';
 import { syncNow } from '../src/services/sync';
 import { useAuthStore } from '../src/store/authStore';
 
@@ -73,7 +73,14 @@ export default function SplashScreen() {
         // let them into the login screen, which will retry the database.
         console.error('Startup failed', error);
         setPhase('failed');
-        setMessage('Could not start the app. Please close and open it again.');
+        // The database lock has an instruction attached, and it is the one
+        // failure the user can actually clear - "close and open it again"
+        // would send them round the loop that caused it.
+        setMessage(
+          error instanceof Error && error.message === DB_LOCKED_MESSAGE
+            ? DB_LOCKED_MESSAGE
+            : 'Could not start the app. Please close and open it again.',
+        );
       }
     };
 

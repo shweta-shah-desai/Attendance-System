@@ -3,7 +3,7 @@ import { Stack } from 'expo-router';
 import { colors } from '../../src/constants/colors';
 
 /**
- * The auth flow: sign in, create a register, and the SMS-code and new-PIN
+ * The auth flow: sign in, create a register, and the email-code and new-PIN
  * steps that the forgotten-PIN path runs through. Every screen draws the same
  * brand backdrop, so they cross-fade rather than slide.
  */

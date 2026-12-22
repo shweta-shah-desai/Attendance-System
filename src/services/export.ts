@@ -57,7 +57,13 @@ export function wageReportHtml(report: MonthlyWageReport, ownerName: string): st
       (r) => `
       <tr>
         <td><strong>${esc(r.empName)}</strong><div class="formula">${esc(r.formula)}</div></td>
-        <td>${esc(wageLabel(r.wageAmt, r.wageType))}</td>
+        <td>${esc(
+          r.serviceRows.length === 1
+            ? wageLabel(r.serviceRows[0].wageAmt, r.serviceRows[0].wageType)
+            : r.serviceRows
+                .map((sv) => `${sv.serviceName}: ${wageLabel(sv.wageAmt, sv.wageType)}`)
+                .join(', '),
+        )}</td>
         <td class="num">${r.tally.Present + r.tally.WFH}</td>
         <td class="num">${r.tally['Half-day']}</td>
         <td class="num">${r.tally.Absent}</td>
@@ -101,7 +107,7 @@ export function attendanceReportHtml(
     <div class="muted">Prepared for ${esc(ownerName)} &middot; ${rows.length} entries</div>
     <table>
       <thead><tr>
-        <th>Date</th><th>Saathi</th><th>Status</th><th>In</th><th>Out</th><th>Remarks</th>
+        <th>Date</th><th>Saathi</th><th>Service</th><th>Status</th><th>In</th><th>Out</th><th>Remarks</th>
       </tr></thead>
       <tbody>
       ${
@@ -111,6 +117,7 @@ export function attendanceReportHtml(
             return `<tr>
               <td>${toUi(r.date)}</td>
               <td>${esc(r.emp_name)}</td>
+              <td>${esc(r.service_name)}</td>
               <td><span class="pill" style="background:${meta.tint};color:${meta.color}">${esc(
                 meta.label,
               )}</span></td>
@@ -119,7 +126,7 @@ export function attendanceReportHtml(
               <td class="muted">${esc(r.remarks ?? '')}</td>
             </tr>`;
           })
-          .join('') || '<tr><td colspan="6" class="muted">Nothing marked in this period.</td></tr>'
+          .join('') || '<tr><td colspan="7" class="muted">Nothing marked in this period.</td></tr>'
       }
       </tbody>
     </table>`;

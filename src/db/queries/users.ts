@@ -60,7 +60,7 @@ export async function createUser(name: string, phone: string): Promise<User> {
 export async function upsertUserFromProfile(profile: {
   id: string;
   name: string;
-  phone: string;
+  phone: string | null;
   email_id?: string | null;
   resi_address?: string | null;
   status?: Status;
@@ -72,13 +72,23 @@ export async function upsertUserFromProfile(profile: {
   const db = await getDb();
   const now = nowIso();
 
-  // join_date belongs to the phone number, not to the row, so the pre-cloud
-  // row's value is carried over before that row is dropped below - otherwise
+  // join_date belongs to the account, not to the row, so the pre-cloud row's
+  // value is carried over before that row is dropped below - otherwise
   // upgrading would reset the join date of a register years old.
+  //
+  // Which row is "the pre-cloud one" used to be answered by the phone number.
+  // Since Phase 7 an account may have no number at all, and `phone = NULL`
+  // matches nothing in SQL - so that predicate would quietly find nothing,
+  // carry no join_date over, and (worse) leave the old row undeleted below,
+  // putting two account rows in a table meant to hold one. Falling back to
+  // "any row that is not this one" is correct because the local `users` table
+  // holds exactly one account: the signed-in one.
+  const legacyWhere = profile.phone ? 'phone = ? AND id <> ?' : 'id <> ?';
+  const legacyArgs = profile.phone ? [profile.phone, profile.id] : [profile.id];
+
   const legacy = await db.getFirstAsync<{ join_date: string | null; created_at: string }>(
-    'SELECT join_date, created_at FROM users WHERE phone = ? AND id <> ?',
-    profile.phone,
-    profile.id,
+    `SELECT join_date, created_at FROM users WHERE ${legacyWhere}`,
+    ...legacyArgs,
   );
   // The EARLIEST of the candidates wins, not the incoming one. For a user
   // upgrading an existing register, auth.users.created_at is today - they only
@@ -90,7 +100,7 @@ export async function upsertUserFromProfile(profile: {
   );
   const joinDate = candidates.length > 0 ? [...candidates].sort()[0] : now;
 
-  await db.runAsync('DELETE FROM users WHERE phone = ? AND id <> ?', profile.phone, profile.id);
+  await db.runAsync(`DELETE FROM users WHERE ${legacyWhere}`, ...legacyArgs);
   await db.runAsync(
     `INSERT INTO users (id, name, email_id, phone, resi_address, status, join_date,
                         pending_sync, deleted_at, created_at, updated_at)
@@ -123,7 +133,7 @@ export async function upsertUserFromProfile(profile: {
 
 export async function updateUser(
   id: string,
-  patch: Partial<Pick<User, 'name' | 'email_id' | 'resi_address' | 'status'>>,
+  patch: Partial<Pick<User, 'name' | 'email_id' | 'phone' | 'resi_address' | 'status'>>,
 ): Promise<void> {
   const entries = Object.entries(patch).filter(([, v]) => v !== undefined);
   if (entries.length === 0) return;
