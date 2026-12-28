@@ -38,6 +38,16 @@ interface Props {
  * Read-only text box that opens a month calendar - the "show calendar to select
  * date" control. Typing is deliberately impossible, so the value handed to the
  * form is always a real date in the dd/mm/yyyy format the spec fixes.
+ *
+ * Nothing interactive is nested inside anything else interactive here, and that
+ * is load-bearing rather than tidiness: react-native-web renders a `Pressable`
+ * carrying `accessibilityRole="button"` as a real `<button>`, and a `<button>`
+ * inside a `<button>` is invalid HTML - React reports it and the tree fails to
+ * hydrate. So the clear icon is a sibling of the field rather than a child of
+ * it, and the scrim is an absolute-fill sibling behind the sheet rather than a
+ * wrapper around it (the same shape BurgerMenu already uses). The two press
+ * tints that used to come from the wrapper's own `pressed` state are lifted
+ * into `pressed` below, so the box still highlights edge to edge.
  */
 export function DateField({
   value,
@@ -50,6 +60,9 @@ export function DateField({
   maxDate,
 }: Props) {
   const [open, setOpen] = useState(false);
+  // Lifted out of the field Pressable so the tint covers the whole box,
+  // including the clear icon that is now a sibling rather than a child.
+  const [pressed, setPressed] = useState(false);
   const [month, setMonth] = useState(() => monthOf(fromUi(value) ?? today()));
 
   const selectedDb = fromUi(value);
@@ -74,43 +87,59 @@ export function DateField({
 
   return (
     <>
-      <Pressable
-        onPress={openPicker}
-        disabled={disabled}
-        style={({ pressed }) => [
+      <View
+        style={[
           styles.box,
           invalid && styles.boxError,
           pressed && !disabled && styles.boxPressed,
           disabled && styles.boxDisabled,
         ]}
-        accessibilityRole="button"
-        accessibilityLabel={title}
-        accessibilityValue={{ text: value || 'not set' }}
-        accessibilityState={{ disabled: !!disabled }}
       >
-        <MaterialCommunityIcons name="calendar-month" size={22} color={colors.primary} />
-        <Text style={[styles.value, !value && styles.placeholder]}>{value || placeholder}</Text>
+        <Pressable
+          onPress={openPicker}
+          onPressIn={() => setPressed(true)}
+          onPressOut={() => setPressed(false)}
+          disabled={disabled}
+          style={styles.boxMain}
+          accessibilityRole="button"
+          accessibilityLabel={title}
+          accessibilityValue={{ text: value || 'not set' }}
+          accessibilityState={{ disabled: !!disabled }}
+        >
+          <MaterialCommunityIcons name="calendar-month" size={22} color={colors.primary} />
+          <Text style={[styles.value, !value && styles.placeholder]}>{value || placeholder}</Text>
+        </Pressable>
+
         {value && !disabled ? (
           <Pressable
             onPress={() => onChange('')}
             hitSlop={12}
+            style={styles.clearBtn}
             accessibilityRole="button"
             accessibilityLabel={'Clear ' + title}
           >
             <MaterialCommunityIcons name="close-circle" size={20} color={colors.textDisabled} />
           </Pressable>
         ) : null}
-      </Pressable>
+      </View>
 
       <Modal transparent visible={open} animationType="fade" onRequestClose={() => setOpen(false)}>
-        <Pressable
-          style={styles.scrim}
-          onPress={() => setOpen(false)}
-          accessibilityRole="button"
-          accessibilityLabel={'Close ' + title + ' calendar'}
-        >
-          {/* Stops a tap inside the sheet from closing it. */}
-          <Pressable style={styles.sheet} onPress={() => {}}>
+        <View style={styles.scrim}>
+          {/* Tap-outside-to-close. It fills the screen *behind* the sheet
+              instead of wrapping it, so the sheet's day cells and footer
+              buttons are not inside this button. Painted first, so the sheet
+              sits on top; absolutely positioned, so it costs no layout. */}
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel={'Close ' + title + ' calendar'}
+          />
+
+          {/* A plain View now. It used to be a Pressable with an empty
+              onPress purely to stop a tap reaching the scrim behind it -
+              unnecessary once the scrim stopped being its ancestor. */}
+          <View style={styles.sheet}>
             <Text style={styles.sheetTitle}>{title}</Text>
 
             <View style={styles.navRow}>
@@ -217,24 +246,43 @@ export function DateField({
                 <Text style={[styles.footerText, styles.footerTextPrimary]}>Today</Text>
               </Pressable>
             </View>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
     </>
   );
 }
 
 const styles = StyleSheet.create({
+  /**
+   * The frame only. The padding and the gap moved to `boxMain` so the field
+   * and the clear icon can be siblings inside it without either one drawing
+   * the border twice.
+   */
   box: {
     minHeight: MIN_TOUCH,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
     borderWidth: 1.5,
     borderColor: colors.border,
     borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
     backgroundColor: colors.surface,
+  },
+  /** The tappable part: everything except the clear icon. */
+  boxMain: {
+    flex: 1,
+    alignSelf: 'stretch',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingLeft: spacing.md,
+    paddingRight: spacing.sm,
+  },
+  /** Stretched rather than icon-sized, so the whole right edge clears. */
+  clearBtn: {
+    alignSelf: 'stretch',
+    justifyContent: 'center',
+    paddingRight: spacing.md,
   },
   boxError: { borderColor: colors.error },
   boxPressed: { backgroundColor: colors.primaryTint },

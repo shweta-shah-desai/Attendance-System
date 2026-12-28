@@ -5,11 +5,11 @@ import {
   listWorkingEmployees,
   type EmployeeFilter,
 } from '../db/queries/employees';
-import type { Employee } from '../types/attendance';
+import type { EmployeeWithWage } from '../types/attendance';
 import { useCurrentUserId } from '../store/authStore';
 
 interface Result {
-  employees: Employee[];
+  employees: EmployeeWithWage[];
   loading: boolean;
   error: string | null;
   reload: () => Promise<void>;
@@ -23,7 +23,7 @@ export function useEmployees(filter: Omit<EmployeeFilter, 'ownerId'> = {}): Resu
   const userId = useCurrentUserId();
   const { status = 'all', search, sort = 'name_asc' } = filter;
 
-  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [employees, setEmployees] = useState<EmployeeWithWage[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -53,7 +53,7 @@ export function useWorkingSaathi(): Result {
 
 /** One Saathi, for the detail screen reached from the All Saathi eye icon. */
 export function useEmployeeDetail(id: string | null) {
-  const [employee, setEmployee] = useState<Employee | null>(null);
+  const [employee, setEmployee] = useState<EmployeeWithWage | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -91,7 +91,7 @@ export function useEmployeeDetail(id: string | null) {
  */
 export function useMarkableSaathi(date: string): Result {
   const userId = useCurrentUserId();
-  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [employees, setEmployees] = useState<EmployeeWithWage[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 

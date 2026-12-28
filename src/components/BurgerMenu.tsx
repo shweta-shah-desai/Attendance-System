@@ -30,9 +30,9 @@ export interface MenuItem {
 }
 
 /**
- * Menu structure exactly as specified: Home, Saathi, Hajari (Attendance),
- * Report - and inside each group, the "add" screen before the list, because
- * that is the order the work happens in.
+ * Menu structure as specified: Home, Saathi, Hajari (Attendance), Payment,
+ * Holidays, My Profile, Report - and inside each group, the "add" screen
+ * before the list, because that is the order the work happens in.
  */
 export const MENU: MenuItem[] = [
   { key: 'home', label: 'Home', icon: 'home-variant', route: '/(tabs)/home' },
@@ -80,7 +80,58 @@ export const MENU: MenuItem[] = [
       },
     ],
   },
-  { key: 'report', label: 'Report', icon: 'chart-box', route: '/(tabs)/reports' },
+  {
+    key: 'payment',
+    label: 'Payment',
+    icon: 'cash-multiple',
+    children: [
+      {
+        key: 'auto-calculation',
+        label: 'Auto Calculation',
+        icon: 'calculator-variant',
+        route: '/payment/auto-calculation',
+      },
+      {
+        key: 'manual-payment',
+        label: 'Manual Payment',
+        icon: 'hand-coin',
+        route: '/payment/manual-payment',
+      },
+      {
+        key: 'advance',
+        label: 'Advance Payment',
+        icon: 'cash-fast',
+        route: '/payment/advance',
+      },
+    ],
+  },
+  { key: 'holidays', label: 'Holidays', icon: 'calendar-star', route: '/holidays' },
+  { key: 'profile', label: 'My Profile', icon: 'account-circle', route: '/profile' },
+  {
+    key: 'report',
+    label: 'Report',
+    icon: 'chart-box',
+    children: [
+      {
+        key: 'monthly-attendance',
+        label: 'Monthly Attendance',
+        icon: 'calendar-account',
+        route: '/reports/monthly-attendance',
+      },
+      {
+        key: 'saathi-count',
+        label: 'Saathi wise Count',
+        icon: 'counter',
+        route: '/reports/saathi-count',
+      },
+      {
+        key: 'payment-report',
+        label: 'Payment',
+        icon: 'cash-multiple',
+        route: '/reports/payment',
+      },
+    ],
+  },
 ];
 
 interface Props {

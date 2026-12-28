@@ -4,13 +4,13 @@ import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { colors, tints } from '../constants/colors';
 import { radius, spacing } from '../constants/spacing';
 import { typography } from '../constants/typography';
-import type { Employee } from '../types/attendance';
-import { employeeStatusLabel, initials, phoneUi, wageLabel } from '../utils/formatters';
+import type { EmployeeWithWage } from '../types/attendance';
+import { employeeStatusLabel, initials, phoneUi, wageTotalLabel } from '../utils/formatters';
 import { toUi } from '../utils/date';
 
 interface Props {
-  employee: Employee;
-  onPress?: (employee: Employee) => void;
+  employee: EmployeeWithWage;
+  onPress?: (employee: EmployeeWithWage) => void;
   /** Hidden on the Working Saathi list, where every row is "Working". */
   showStatus?: boolean;
   /** Drops the divider on the last row so it does not float above the card edge. */
@@ -20,7 +20,9 @@ interface Props {
 /** One Saathi as a list row - shared by Working Saathi and All Saathi. */
 export function SaathiRow({ employee, onPress, showStatus = false, last = false }: Props) {
   const working = employee.status === 'active';
-  const tenure = [employee.start_date && toUi(employee.start_date), employee.end_date && toUi(employee.end_date)]
+  // The union of the service windows since v10 - when this Saathi worked at
+  // all, rather than when any one of their jobs did.
+  const tenure = [employee.tenure_from && toUi(employee.tenure_from), employee.tenure_to && toUi(employee.tenure_to)]
     .filter(Boolean)
     .join('  to  ');
 
@@ -34,7 +36,11 @@ export function SaathiRow({ employee, onPress, showStatus = false, last = false 
         pressed && onPress ? styles.rowPressed : null,
       ]}
       accessibilityRole={onPress ? 'button' : 'text'}
-      accessibilityLabel={employee.name + ', ' + wageLabel(employee.wage_amt, employee.wage_type)}
+      accessibilityLabel={
+        employee.name +
+        ', ' +
+        wageTotalLabel(employee.wage_total, employee.wage_types, employee.service_count)
+      }
     >
       <View style={styles.avatar}>
         <Text style={styles.avatarText}>{initials(employee.name)}</Text>
@@ -44,7 +50,9 @@ export function SaathiRow({ employee, onPress, showStatus = false, last = false 
         <Text style={styles.name} numberOfLines={1}>
           {employee.name}
         </Text>
-        <Text style={styles.wage}>{wageLabel(employee.wage_amt, employee.wage_type)}</Text>
+        <Text style={styles.wage}>
+          {wageTotalLabel(employee.wage_total, employee.wage_types, employee.service_count)}
+        </Text>
 
         {employee.phone ? (
           <View style={styles.metaRow}>

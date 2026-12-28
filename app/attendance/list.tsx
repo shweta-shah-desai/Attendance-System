@@ -25,10 +25,12 @@ import { radius, shadow, spacing, MIN_TOUCH } from '../../src/constants/spacing'
 import { typography } from '../../src/constants/typography';
 import { useAuth } from '../../src/hooks/useAuth';
 import { deleteAttendance } from '../../src/db/queries/attendance';
+import { scheduleSync } from '../../src/services/sync';
 import { useAttendanceRange } from '../../src/hooks/useAttendance';
+import { useEmployees } from '../../src/hooks/useEmployees';
 import type { AttendanceWithEmployee } from '../../src/types/attendance';
 import { fromUi, lastNDays, prettyDate, toUi, today } from '../../src/utils/date';
-import { statusMeta } from '../../src/utils/formatters';
+import { employeeStatusLabel, statusMeta, wageTotalLabel } from '../../src/utils/formatters';
 
 /** The filter combo values the spec fixes. */
 type RangeKey = '7' | '30' | '90' | 'custom';
@@ -55,6 +57,9 @@ const DEFAULT_DAYS = 7;
  */
 const COL = { date: 80, status: 98, actions: 74 } as const;
 
+/** The value the Saathi combo carries when it is not filtering. */
+const ALL_SAATHI = '';
+
 /**
  * "Attendance List" - every attendance entry inside a date window.
  *
@@ -62,11 +67,35 @@ const COL = { date: 80, status: 98, actions: 74 } as const;
  * comes from the filter combo (7 / 30 / 90 days, or a custom From-To pair) and
  * the rows arrive already sorted by date with the latest first, which is the
  * default the spec asks for.
+ *
+ * A Saathi filter sits above that window and starts **blank**, which is the
+ * spec's default and the right one: the screen is "the Hajari lately" before it
+ * is "this person's Hajari", and opening on one Saathi would hide the rest
+ * behind a filter nobody set. Blank is a real option in the combo rather than
+ * only an initial state, so the filter can be taken off again.
+ *
+ * The filter is applied in SQL, not over the loaded rows - `listAttendanceRange`
+ * already takes an `empId`. A 90-day window over a household of six is a few
+ * hundred rows, so filtering in JS would work; doing it in the query means the
+ * count under the filter ("12 entries") is the count of what matched, with no
+ * second definition of the window to keep in step.
  */
 export default function AttendanceListScreen() {
   const { status: authStatus } = useAuth();
 
   const [range, setRange] = useState<RangeKey>(String(DEFAULT_DAYS) as RangeKey);
+  /** Blank by default - every Saathi. See the doc comment above. */
+  const [empId, setEmpId] = useState<string>(ALL_SAATHI);
+
+  // Every Saathi, working or not: an entry marked for somebody who has since
+  // stopped coming is still in the window, and a filter that could not name
+  // them would look like the entries had gone.
+  const {
+    employees,
+    loading: saathiLoading,
+    error: saathiError,
+    reload: reloadSaathi,
+  } = useEmployees();
   // Custom Date opens on the same window as the default 7 Days filter, so
   // switching to it shows the list the user was already looking at.
   const [fromText, setFromText] = useState(() => toUi(lastNDays(DEFAULT_DAYS).from));
@@ -101,7 +130,34 @@ export default function AttendanceListScreen() {
     [range, customReady, customFrom, customTo],
   );
 
-  const { entries, loading, error, reload } = useAttendanceRange(span.from, span.to);
+  const { entries, loading, error, reload } = useAttendanceRange(
+    span.from,
+    span.to,
+    empId || null,
+  );
+
+  const saathiOptions = useMemo<ReadonlyArray<DropdownOption<string>>>(
+    () => [
+      {
+        value: ALL_SAATHI,
+        label: 'All Saathi',
+        hint: 'Every entry in the period',
+        icon: 'account-group',
+      },
+      ...employees.map((e) => ({
+        value: e.id,
+        label: e.name,
+        hint:
+          wageTotalLabel(e.wage_total, e.wage_types, e.service_count) +
+          '  •  ' +
+          employeeStatusLabel(e.status),
+        icon: e.status === 'active' ? 'account-check' : 'account-off',
+      })),
+    ],
+    [employees],
+  );
+
+  const selected = employees.find((e) => e.id === empId) ?? null;
 
   // The row awaiting a yes/no on permanent delete, and what came of the last one.
   const [pending, setPending] = useState<AttendanceWithEmployee | null>(null);
@@ -126,6 +182,9 @@ export default function AttendanceListScreen() {
     setDeleteError(null);
     try {
       await deleteAttendance(pending.id);
+      // A soft delete pushes like any other row, so the deletion reaches the
+      // other devices instead of being resurrected by their next pull.
+      scheduleSync();
       const gone = pending.emp_name + ' on ' + toUi(pending.date);
       setPending(null);
       // Back to the list, minus the row that was just removed.
@@ -147,7 +206,8 @@ export default function AttendanceListScreen() {
   useFocusEffect(
     useCallback(() => {
       void reload();
-    }, [reload]),
+      void reloadSaathi();
+    }, [reload, reloadSaathi]),
   );
 
   if (authStatus === 'unauthenticated') return <Redirect href="/(auth)/login" />;
@@ -215,6 +275,21 @@ export default function AttendanceListScreen() {
             </View>
           }
         >
+          {/* Above the period's own fields, because it is the broader cut: a
+              household narrows to a person first and to a fortnight second. */}
+          <Field label="Saathi name" hint={selected ? undefined : 'Blank shows every Saathi'}>
+            <Dropdown
+              title="Saathi name"
+              value={empId}
+              options={saathiOptions}
+              onChange={setEmpId}
+              placeholder={saathiLoading ? 'Loading...' : 'All Saathi'}
+              disabled={saathiLoading && employees.length === 0}
+            />
+          </Field>
+
+          {saathiError ? <FieldError message={saathiError} /> : null}
+
           {range === 'custom' ? (
             <>
               <Field label="From date" required>
@@ -241,7 +316,10 @@ export default function AttendanceListScreen() {
         </Card>
 
         <Text style={styles.summaryLine}>
-          {(entries.length === 1 ? '1 entry' : entries.length + ' entries') + '  •  ' + rangeLabel}
+          {(entries.length === 1 ? '1 entry' : entries.length + ' entries') +
+            '  •  ' +
+            rangeLabel +
+            (selected ? '  •  ' + selected.name : '')}
         </Text>
 
         <View style={styles.tableCard}>
@@ -286,9 +364,11 @@ export default function AttendanceListScreen() {
                 color={colors.textDisabled}
               />
               <Text style={styles.emptyText}>
-                {customReady
-                  ? 'No attendance was marked in this period.'
-                  : 'Choose a From and a To date to see entries.'}
+                {!customReady
+                  ? 'Choose a From and a To date to see entries.'
+                  : selected
+                    ? 'No attendance was marked for ' + selected.name + ' in this period.'
+                    : 'No attendance was marked in this period.'}
               </Text>
               {!customReady ? null : (
                 <Pressable
@@ -330,38 +410,63 @@ interface RowProps {
  * One table row: the date, who it is for, how the day was marked, and the two
  * per-row actions. The whole row opens the detail screen as well as the eye,
  * which is how the All Saathi table already behaves.
+ *
+ * The row is a View wrapping a Pressable over the three data cells, rather
+ * than one Pressable wrapping everything. Delete is a genuinely different
+ * action from view, so unlike the All Saathi table these icons cannot simply
+ * stop being buttons - they have to become siblings of the row's tap target
+ * instead of children of it. react-native-web renders a `Pressable` with
+ * `accessibilityRole="button"` as a real `<button>`, and nesting those is
+ * invalid HTML that React will not hydrate.
+ *
+ * `pressed` is tracked here instead of being taken from the inner Pressable's
+ * render prop, so the highlight still covers the full row width - the action
+ * cell included - exactly as it did when the row was one big button.
+ *
+ * Column widths and gaps are unchanged, so the header row above still lines
+ * up: `rowMain` takes the width the three data cells used to occupy together.
  */
 function Row({ entry, striped, onView, onDelete }: RowProps) {
   const meta = statusMeta[entry.status];
-  const description = toUi(entry.date) + ', ' + entry.emp_name + ', ' + meta.label;
+  const description =
+    toUi(entry.date) + ', ' + entry.emp_name + ', ' + entry.service_name + ', ' + meta.label;
+  const [pressed, setPressed] = useState(false);
 
   return (
-    <Pressable
-      onPress={() => onView(entry)}
-      style={({ pressed }) => [
-        styles.row,
-        striped && styles.rowStriped,
-        pressed && styles.rowPressed,
-      ]}
-      accessibilityRole="button"
-      accessibilityLabel={description}
-    >
-      <Text style={[styles.dateText, { width: COL.date }]} numberOfLines={1}>
-        {toUi(entry.date)}
-      </Text>
+    <View style={[styles.row, striped && styles.rowStriped, pressed && styles.rowPressed]}>
+      <Pressable
+        onPress={() => onView(entry)}
+        onPressIn={() => setPressed(true)}
+        onPressOut={() => setPressed(false)}
+        style={styles.rowMain}
+        accessibilityRole="button"
+        accessibilityLabel={description}
+      >
+        <Text style={[styles.dateText, { width: COL.date }]} numberOfLines={1}>
+          {toUi(entry.date)}
+        </Text>
 
-      <Text style={[styles.nameText, styles.flexCell]} numberOfLines={2}>
-        {entry.emp_name}
-      </Text>
-
-      <View style={[styles.statusCell, { width: COL.status }]}>
-        <View style={[styles.pill, { backgroundColor: meta.tint }]}>
-          <MaterialCommunityIcons name={meta.icon as never} size={14} color={meta.color} />
-          <Text style={[styles.pillText, { color: meta.color }]} numberOfLines={1}>
-            {meta.label}
+        <View style={styles.flexCell}>
+          <Text style={styles.nameText} numberOfLines={2}>
+            {entry.emp_name}
+          </Text>
+          {/* Which job the mark is for (v11). Always shown, including the "All"
+              a Saathi with one undivided service carries: a row that names it
+              on some lines and not others reads as a missing value. */}
+          <Text style={styles.serviceText} numberOfLines={1}>
+            {entry.service_name}
           </Text>
         </View>
-      </View>
+
+        <View style={[styles.statusCell, { width: COL.status }]}>
+          <View style={[styles.pill, { backgroundColor: meta.tint }]}>
+            <MaterialCommunityIcons name={meta.icon as never} size={14} color={meta.color} />
+            <Text style={[styles.pillText, { color: meta.color }]} numberOfLines={1}>
+              {meta.label}
+            </Text>
+          </View>
+        </View>
+      </Pressable>
 
       <View style={[styles.actionCell, { width: COL.actions }]}>
         <Pressable
@@ -388,7 +493,7 @@ function Row({ entry, striped, onView, onDelete }: RowProps) {
           <MaterialCommunityIcons name="delete" size={18} color={colors.error} />
         </Pressable>
       </View>
-    </Pressable>
+    </View>
   );
 }
 
@@ -522,8 +627,21 @@ const styles = StyleSheet.create({
   },
   rowStriped: { backgroundColor: tints.neutral },
   rowPressed: { backgroundColor: colors.primaryTint },
+  /**
+   * The row's tap target: the date, name and status cells. `flex: 1` leaves
+   * exactly the action cell's fixed width beside it, and the gap repeats the
+   * row's own so the cells stay on the header's column boundaries.
+   */
+  rowMain: {
+    flex: 1,
+    alignSelf: 'stretch',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
 
   dateText: { ...typography.caption, fontSize: 12, color: colors.textPrimary, letterSpacing: 0.2 },
+  serviceText: { ...typography.caption, fontSize: 11, marginTop: 1 },
   nameText: { ...typography.bodyStrong, fontSize: 15 },
 
   statusCell: { alignItems: 'flex-start' },

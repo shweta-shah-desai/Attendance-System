@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  getAttendance,
+  eligibleServicesOn,
   getAttendanceById,
+  getDayMarks,
   listAttendanceRange,
   monthDayMarks,
   type DayMark,
+  type EligibleService,
 } from '../db/queries/attendance';
 import type { Attendance, AttendanceWithEmployee } from '../types/attendance';
 import { overviewStats, type OverviewStats } from '../db/queries/reports';
@@ -64,25 +66,39 @@ export function useOverview(date: string = today(), month: string = currentMonth
 }
 
 /**
- * The row that already exists for one Saathi on one date, if any.
+ * What can be marked for one Saathi on one date, and what already is.
  *
- * The Hajari form uses it to say "this day is already marked as X" before the
- * user saves, because saving updates that row instead of adding a second one.
+ * Since v11 a day is one row per service, so the Hajari form needs both halves
+ * at once: the services whose Kaam period covers the date - its checkbox list -
+ * and the marks already standing against them, so it can say "Cooking is
+ * already Present" before anything is saved.
+ *
+ * An empty list is a real answer, not an error: a Saathi whose only job ended
+ * last month has nothing to mark on this date, and the form says so rather
+ * than offering an empty save.
  */
-export function useExistingEntry(empId: string | null, date: string | null) {
-  const [entry, setEntry] = useState<Attendance | null>(null);
+export function useDayServices(empId: string | null, date: string | null) {
+  const [services, setServices] = useState<EligibleService[]>([]);
+  const [marks, setMarks] = useState<Record<string, Attendance>>({});
   const [loading, setLoading] = useState(false);
 
   const reload = useCallback(async () => {
     if (!empId || !date) {
-      setEntry(null);
+      setServices([]);
+      setMarks({});
       return;
     }
     setLoading(true);
     try {
-      setEntry(await getAttendance(empId, date));
+      const [eligible, existing] = await Promise.all([
+        eligibleServicesOn(empId, date),
+        getDayMarks(empId, date),
+      ]);
+      setServices(eligible);
+      setMarks(Object.fromEntries(existing.map((m) => [m.service_name, m])));
     } catch {
-      setEntry(null);
+      setServices([]);
+      setMarks({});
     } finally {
       setLoading(false);
     }
@@ -92,7 +108,7 @@ export function useExistingEntry(empId: string | null, date: string | null) {
     void reload();
   }, [reload]);
 
-  return { entry, loading, reload };
+  return { services, marks, loading, reload };
 }
 
 /**
@@ -102,7 +118,16 @@ export function useExistingEntry(empId: string | null, date: string | null) {
  * simply means "nothing to show yet" rather than an error, so the screen can
  * render the pickers without a failed query behind them.
  */
-export function useAttendanceRange(from: string | null, to: string | null) {
+export function useAttendanceRange(
+  from: string | null,
+  to: string | null,
+  /**
+   * One Saathi, or null for all of them - the Attendance List's own filter.
+   * Null rather than an empty string, so "no filter" cannot be confused with a
+   * Saathi whose id has not arrived yet.
+   */
+  empId: string | null = null,
+) {
   const userId = useCurrentUserId();
   const [entries, setEntries] = useState<AttendanceWithEmployee[]>([]);
   const [loading, setLoading] = useState(true);
@@ -118,13 +143,13 @@ export function useAttendanceRange(from: string | null, to: string | null) {
     setLoading(true);
     setError(null);
     try {
-      setEntries(await listAttendanceRange({ from, to, ownerId: userId }));
+      setEntries(await listAttendanceRange({ from, to, ownerId: userId, empId }));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load the attendance list');
     } finally {
       setLoading(false);
     }
-  }, [from, to, userId]);
+  }, [from, to, userId, empId]);
 
   useEffect(() => {
     void reload();

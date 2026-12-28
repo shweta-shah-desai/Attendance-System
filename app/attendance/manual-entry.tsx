@@ -27,13 +27,14 @@ import {
 import { colors, tints } from '../../src/constants/colors';
 import { radius, spacing, MIN_TOUCH } from '../../src/constants/spacing';
 import { typography } from '../../src/constants/typography';
-import { upsertAttendance } from '../../src/db/queries/attendance';
+import { markServicesOn } from '../../src/db/queries/attendance';
+import { scheduleSync } from '../../src/services/sync';
 import { useAuth } from '../../src/hooks/useAuth';
-import { useExistingEntry } from '../../src/hooks/useAttendance';
+import { useDayServices } from '../../src/hooks/useAttendance';
 import { useMarkableSaathi } from '../../src/hooks/useEmployees';
 import type { Employee } from '../../src/types/attendance';
 import { fromUi, prettyDate, today, toUi } from '../../src/utils/date';
-import { initials, statusMeta, wageLabel } from '../../src/utils/formatters';
+import { initials, statusMeta, wageTotalLabel } from '../../src/utils/formatters';
 import {
   HAJARI_STATUSES,
   hajariSchema,
@@ -107,7 +108,15 @@ export default function HajariScreen() {
     error: listError,
     reload,
   } = useMarkableSaathi(dateDb ?? '');
-  const { entry: existing } = useExistingEntry(empId, dateDb);
+  // The jobs that can be marked on this date, and what is already marked
+  // against them - see `useDayServices`.
+  const { services: dayServices, marks: dayMarks } = useDayServices(empId, dateDb);
+  /**
+   * Which of them this save is for. Null means "not touched yet", which reads
+   * as all of them: the spec's default is every box ticked, and a household
+   * marking a day almost never means one job and not another.
+   */
+  const [picked, setPicked] = useState<string[] | null>(null);
 
   useFocusEffect(
     useCallback(() => {
@@ -129,6 +138,21 @@ export default function HajariScreen() {
   }, [initialDate, setValue]);
 
   const selected = employees.find((e) => e.id === empId) ?? null;
+
+  // A new Saathi or date is a different day's work, so the ticks go back to
+  // the default. Keeping them would carry one Saathi's choice onto the next.
+  useEffect(() => {
+    setPicked(null);
+  }, [empId, dateDb]);
+
+  const chosen = picked ?? dayServices.map((svc) => svc.service_name);
+  const toggleService = (name: string) => {
+    setSaveError(null);
+    setPicked((prev) => {
+      const base = prev ?? dayServices.map((svc) => svc.service_name);
+      return base.includes(name) ? base.filter((n) => n !== name) : [...base, name];
+    });
+  };
 
   /** Suggestions for what is typed; the whole list when the box is empty. */
   const suggestions = useMemo(() => {
@@ -181,9 +205,14 @@ export default function HajariScreen() {
     setShowSummary(false);
     setSaveError(null);
     setSaving(true);
-    const wasUpdate = existing != null;
+    if (chosen.length === 0) {
+      setSaveError('Tick at least one service to mark.');
+      setSaving(false);
+      return;
+    }
+    const wasUpdate = chosen.some((name) => dayMarks[name] != null);
     try {
-      await upsertAttendance({
+      await markServicesOn({
         emp_id: values.emp_id,
         date: db,
         time_in: null,
@@ -192,17 +221,26 @@ export default function HajariScreen() {
         remarks: values.remarks?.trim() || null,
         entry_type: 'manual',
         entered_by: user?.id ?? null,
+        service_names: chosen,
       });
+      scheduleSync();
 
       // Keep the date so several Saathi can be marked for the same day in a row.
       reset({ ...defaults, date: values.date });
       setSuggestOpen(false);
+      setPicked(null);
       flashSaved(
         values.name.trim() +
           (wasUpdate ? ' updated to ' : ' marked ') +
           values.status +
           ' on ' +
-          values.date,
+          values.date +
+          (dayServices.length > 1
+            ? ' for ' +
+              (chosen.length === dayServices.length
+                ? 'all ' + chosen.length + ' services'
+                : chosen.join(' and '))
+            : ''),
       );
     } catch (e) {
       setSaveError(
@@ -395,7 +433,7 @@ export default function HajariScreen() {
                 <View style={styles.chosen}>
                   <MaterialCommunityIcons name="check-circle" size={16} color={colors.success} />
                   <Text style={styles.chosenText}>
-                    {wageLabel(selected.wage_amt, selected.wage_type)}
+                    {wageTotalLabel(selected.wage_total, selected.wage_types, selected.service_count)}
                   </Text>
                 </View>
               ) : null}
@@ -431,7 +469,7 @@ export default function HajariScreen() {
                         <View style={styles.suggestText}>
                           <Text style={styles.suggestName}>{emp.name}</Text>
                           <Text style={styles.suggestMeta}>
-                            {wageLabel(emp.wage_amt, emp.wage_type)}
+                            {wageTotalLabel(emp.wage_total, emp.wage_types, emp.service_count)}
                           </Text>
                         </View>
                         <MaterialCommunityIcons
@@ -446,15 +484,68 @@ export default function HajariScreen() {
               ) : null}
             </Field>
 
-            {existing ? (
-              <View style={styles.noticeBox}>
-                <MaterialCommunityIcons name="information" size={18} color={colors.info} />
-                <Text style={styles.noticeText}>
-                  {'Already marked ' +
-                    existing.status +
-                    ' on this date. Saving will update that entry.'}
-                </Text>
-              </View>
+            {/* The jobs this day is being marked for (v11). Shown whenever a
+                Saathi is picked, even for a single service, because the row is
+                also where "already marked Present" is said - and a form that
+                hides which job it is about would be guessing on the user's
+                behalf. */}
+            {selected && dateDb ? (
+              <Field
+                label="Services"
+                required
+                hint={
+                  dayServices.length > 1
+                    ? 'All ticked by default - untick a job they did not do'
+                    : undefined
+                }
+              >
+                {dayServices.length === 0 ? (
+                  <View style={styles.noticeBox}>
+                    <MaterialCommunityIcons name="tag-off" size={18} color={colors.warning} />
+                    <Text style={styles.noticeText}>
+                      {selected.name +
+                        ' has no service running on ' +
+                        dateUi +
+                        '. Check their Kaam From and Kaam Till dates on the Saathi page.'}
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={styles.serviceList}>
+                    {dayServices.map((svc) => {
+                      const ticked = chosen.includes(svc.service_name);
+                      const mark = dayMarks[svc.service_name];
+                      return (
+                        <Pressable
+                          key={svc.service_name}
+                          onPress={() => toggleService(svc.service_name)}
+                          style={({ pressed }) => [
+                            styles.serviceRow,
+                            pressed && styles.serviceRowPressed,
+                          ]}
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: ticked }}
+                          accessibilityLabel={svc.service_name + ' (' + svc.wage_type + ')'}
+                          testID={'service-' + svc.service_name}
+                        >
+                          <MaterialCommunityIcons
+                            name={ticked ? 'checkbox-marked' : 'checkbox-blank-outline'}
+                            size={22}
+                            color={ticked ? colors.primary : colors.textDisabled}
+                          />
+                          <View style={styles.serviceText}>
+                            <Text style={styles.serviceName}>{svc.service_name}</Text>
+                            <Text style={styles.serviceHint}>
+                              {mark
+                                ? 'Already ' + mark.status + ' - saving updates it'
+                                : svc.wage_type}
+                            </Text>
+                          </View>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+              </Field>
             ) : null}
 
             <Field label="Att." required error={errors.status?.message}>
@@ -655,6 +746,29 @@ const styles = StyleSheet.create({
   suggestText: { flex: 1 },
   suggestName: { ...typography.bodyStrong, fontSize: 15 },
   suggestMeta: { ...typography.caption, fontSize: 12 },
+
+  // The service checkbox list. Rows rather than chips: each one carries a
+  // second line ("Already Present - saving updates it"), which a chip cannot.
+  serviceList: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    overflow: 'hidden',
+  },
+  serviceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: MIN_TOUCH,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  serviceRowPressed: { backgroundColor: colors.primaryTint },
+  serviceText: { flex: 1 },
+  serviceName: { ...typography.bodyStrong, fontSize: 15 },
+  serviceHint: { ...typography.caption, fontSize: 12, marginTop: 2 },
 
   noticeBox: {
     flexDirection: 'row',
